@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 import numpy as np
 import pytest
@@ -318,3 +319,108 @@ def test_two_seat_miners_and_three_validators_reach_a_good_verdict_through_the_p
     v = subprocess.run([PY, cli, "verdict", "--rounds", "2", "--min-commits", "1"] + dirs, env=env,
                        capture_output=True, encoding="utf-8", errors="replace", timeout=120)
     assert v.returncode == 0 and "SR_NET_VERDICT GOOD 5 nodes, 2 identical records" in v.stdout, v.stdout
+
+
+# ---------------------------------------------------------------- the runner never outlives the seat (12-06 GPU check)
+# Found on the 5090: the RAM-floor guard's os._exit(86) ended only the seat wrapper; the runner (a separate process)
+# kept training with ~10 GiB of RAM and its VRAM, and the miner's retry then refused on RAM. A miner's timeout kill of
+# the wrapper orphaned it the same way.
+
+_PARENT_SRC = r'''
+import os, subprocess, sys, time
+sys.path.insert(0, sys.argv[1])
+import sr_seat as S
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+mode = sys.argv[2]
+if mode == "bind":
+    S._LIVE_CHILDREN.append(child)
+    print("BOUND", S._bind_child_to_this_process(child), flush=True)
+    print("CHILD", child.pid, flush=True)
+    os._exit(7)
+elif mode == "floor":
+    S._LIVE_CHILDREN.append(child)
+    print("CHILD", child.pid, flush=True)
+    S.start_ram_watchdog(1.0, sys.argv[3], ram_fn=lambda: 0.5, period=0.1)
+    time.sleep(60)
+'''
+
+
+def _pid_alive(pid):
+    if os.name == "nt":
+        out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/NH"], capture_output=True, encoding="utf-8",
+                             errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        return str(pid) in out
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _run_parent(tmp_path, mode):
+    src = tmp_path / "parent.py"
+    src.write_text(_PARENT_SRC, encoding="utf-8")
+    tools = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools")
+    r = subprocess.run([sys.executable, str(src), tools, mode, str(tmp_path / "floors.log")], capture_output=True,
+                       encoding="utf-8", errors="replace", timeout=120)
+    pid = int([ln.split()[1] for ln in r.stdout.splitlines() if ln.startswith("CHILD ")][0])
+    return r, pid
+
+
+def _wait_dead(pid, s=15.0):
+    t = time.time()
+    while time.time() - t < s:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.25)
+    return False
+
+
+@pytest.mark.skipif(os.name != "nt", reason="job objects are Windows")
+def test_runner_dies_when_the_seat_process_exits_abruptly(tmp_path):
+    r, pid = _run_parent(tmp_path, "bind")
+    try:
+        assert "BOUND True" in r.stdout, r.stdout + r.stderr
+        assert r.returncode == 7
+        assert _wait_dead(pid), "runner outlived its seat process"
+    finally:
+        if _pid_alive(pid):
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
+
+
+def test_floor_breach_kills_the_runner_then_exits_86(tmp_path):
+    r, pid = _run_parent(tmp_path, "floor")
+    try:
+        assert r.returncode == 86, r.stdout + r.stderr
+        assert "FLOOR KILL" in (tmp_path / "floors.log").read_text(encoding="utf-8")
+        assert _wait_dead(pid), "floor kill left the runner alive"
+    finally:
+        if _pid_alive(pid):
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
+            else:
+                os.kill(pid, 9)
+
+
+def test_run_child_registers_binds_and_unregisters(tmp_path):
+    import sr_seat as S
+    seen = {}
+
+    class P:
+        pid, returncode = 4242, 0
+
+        def wait(self, timeout=None):
+            seen["registered"] = self in S._LIVE_CHILDREN
+            return 0
+
+    def popen(argv, **kw):
+        seen["argv"] = argv
+        return P()
+
+    job = {"snaps_out": str(tmp_path / "none")}
+    code, snaps, meta = S.run_child(job, str(tmp_path / "j.json"), str(tmp_path / "l.out"), {}, popen=popen,
+                                    bind=lambda p: seen.setdefault("bound", p.pid))
+    assert (code, snaps, meta) == (0, {}, {})
+    assert seen["registered"] and seen["bound"] == 4242
+    assert not S._LIVE_CHILDREN

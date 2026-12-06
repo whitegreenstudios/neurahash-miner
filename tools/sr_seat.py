@@ -405,9 +405,76 @@ def available_ram_gib():
     raise RuntimeError("cannot read available RAM")
 
 
-def start_ram_watchdog(kill_gib, log_path, ram_fn=available_ram_gib, period=2.0, kill=lambda: os._exit(EXIT_FLOOR)):
-    """2 s polls; ends THIS process when available RAM falls below kill_gib (an unreadable value counts as a breach
-    after 5 polls in a row)."""
+_LIVE_CHILDREN = []                                      # runner processes of THIS seat (killed on a floor breach)
+_JOB_HANDLES = []                                        # Windows job objects, held open for this process's lifetime
+
+
+def _bind_child_to_this_process(proc):
+    """Windows: put the runner in a job object with KILL_ON_JOB_CLOSE, so it dies whenever THIS process dies (floor
+    breach, timeout kill by the miner, a stopped miner). Before 3.10.0-rc fix: os._exit / a parent kill left the
+    runner orphaned with ~10 GiB of RAM and its VRAM. Elsewhere: no-op (the floor path kills it explicitly)."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.OpenProcess.restype = wintypes.HANDLE
+
+        class LIMIT(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class IOC(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in ("ReadOperationCount", "WriteOperationCount",
+                                                         "OtherOperationCount", "ReadTransferCount",
+                                                         "WriteTransferCount", "OtherTransferCount")]
+
+        class EXT(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", LIMIT), ("IoInfo", IOC), ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return False
+        info = EXT()
+        info.BasicLimitInformation.LimitFlags = 0x2000                    # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(wintypes.HANDLE(job), 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(wintypes.HANDLE(job))
+            return False
+        h = k32.OpenProcess(0x0001 | 0x0100, False, int(proc.pid))       # PROCESS_TERMINATE | PROCESS_SET_QUOTA
+        ok = bool(h) and bool(k32.AssignProcessToJobObject(wintypes.HANDLE(job), wintypes.HANDLE(h)))
+        if h:
+            k32.CloseHandle(wintypes.HANDLE(h))
+        if not ok:
+            k32.CloseHandle(wintypes.HANDLE(job))
+            return False
+        _JOB_HANDLES.append(job)                                          # never closed: closing kills the runner
+        return True
+    except Exception:                                                     # noqa: BLE001
+        return False
+
+
+def _floor_kill():
+    """Floor breach: end every live runner of this seat, then this process (exit 86)."""
+    for p in list(_LIVE_CHILDREN):
+        try:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=30)
+        except Exception:                                                 # noqa: BLE001
+            pass
+    os._exit(EXIT_FLOOR)
+
+
+def start_ram_watchdog(kill_gib, log_path, ram_fn=available_ram_gib, period=2.0, kill=_floor_kill):
+    """2 s polls; ends the runner(s) and THIS process when available RAM falls below kill_gib (an unreadable value
+    counts as a breach after 5 polls in a row)."""
     stop, miss = threading.Event(), [0]
 
     def loop():
@@ -489,17 +556,31 @@ def _parent_torch():
     return torch
 
 
-def run_child(job, job_path, log_path, env, timeout_s=None, python=None, spawn=subprocess.run):
-    """Start tools/sr_seat_child.py on `job`; returns (exit code, snapshots, meta) -- snapshots {} when none."""
+def run_child(job, job_path, log_path, env, timeout_s=None, python=None, popen=subprocess.Popen,
+              bind=_bind_child_to_this_process):
+    """Start tools/sr_seat_child.py on `job`; returns (exit code, snapshots, meta) -- snapshots {} when none. The
+    runner is bound to this process (it cannot outlive it) and registered for the RAM-floor kill."""
     with open(job_path, "w", encoding="utf-8") as f:
         json.dump(job, f, indent=1, sort_keys=True)
     with open(log_path, "ab") as lf:
-        p = spawn([python or sys.executable, CHILD, "--job", job_path], env=env, stdout=lf, stderr=subprocess.STDOUT,
-                  timeout=timeout_s, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        p = popen([python or sys.executable, CHILD, "--job", job_path], env=env, stdout=lf, stderr=subprocess.STDOUT,
+                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        _LIVE_CHILDREN.append(p)
+        try:
+            bind(p)
+            try:
+                code = p.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+                raise
+        finally:
+            if p in _LIVE_CHILDREN:
+                _LIVE_CHILDREN.remove(p)
     if not os.path.exists(job["snaps_out"] + ".json"):
-        return p.returncode, {}, {}
+        return code, {}, {}
     snaps, meta = CH.load_snaps(job["snaps_out"])
-    return p.returncode, snaps, meta
+    return code, snaps, meta
 
 
 def run(box, bundle_dir, out_dir, *, dry_run=False, environ=None, log=_say):

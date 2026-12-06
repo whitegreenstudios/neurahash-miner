@@ -34,6 +34,45 @@ else runs (or that you run from the full node package).
 
 ---
 
+## Alpha 3.10.0 (2026-12-06) — the all-in-one node (test-only, default off): one program for miner, validator and round closer
+
+**What it is.** `tools/neura_node.py` is one supervisor that runs, on one PC, the pieces a coordinator used to
+run centrally: a **shared-round validator** that also takes its turn as the round's **closer** (the closer rotates
+between validators with a hand-over, so no single machine closes every round), the stage-S1 **light validator**,
+and a miner seat. `tools/sr_miner.py` is the shared-round protocol client it starts (miner, validator / closer,
+`genesis`, `precheck`, `selftest`). The round rules themselves (`neura_l1/shared_round.py`, an integer-only path,
+plus its frozen known-answer vectors `neura_l1/shared_round_kat.json`) ship here, so anyone can check a round.
+
+**Status — read this literally.**
+- **Test-only and default OFF.** Everything refuses unless `NEURAHASH_SHARED_ROUND=shadow`. It runs its own
+  campaign on its own relay names and never touches the live GLM lane, the coordinator's chain or any payout.
+  Nothing it does is merged into the live model and nothing is paid.
+- **Every start runs a self-test first** (`python tools/sr_miner.py selftest`): the shared-round integer path is
+  checked against the frozen vectors, and the node does not start on anything but `SHARED_ROUND_SELFTEST GO`.
+- **Validator in this public release = LIGHT only.** The full validator (re-scoring contributions on the CPU or
+  the GPU) needs the private coordinator code, so the node plans the light validator here and says why in its
+  plan. GPU validator votes are shadow-only (weight 0) everywhere, including the private build.
+- **No GPU miner seat in this public release.** The shared-round GPU seat drives a GLM training runner that is not
+  published; on a GPU PC the node plans no miner seat and says so. The numpy `--fixture` miner exists for CPU
+  tests. So, in public, the node is a validator + round closer, not yet a 3-in-1 miner.
+- The work directory holds the node's own signed round state; keep it on a durable drive (temp folders are
+  refused).
+
+**Try it (CPU only, no network: a local directory stands in for the relay).**
+
+```
+set NEURAHASH_SHARED_ROUND=shadow
+python tools/sr_miner.py selftest
+python tools/neura_node.py plan
+python tools/neura_node.py genesis --fixture --out manifest.json --campaign try --run-tag try-1 --miners node-0=5090,node-1=4060,node-2=5090 --validators 3 --h-steps 3 --d-commit 120 --d-close 240 --grace 5 --close-wait 20 --closer-handover 60,400
+```
+
+then one `python tools/neura_node.py run --manifest manifest.json --manifest-sha <MANIFEST_SHA printed above>
+--relay dir:RELAY --fixture --index I --workdir D:
+eura_node	ry-I --max-round 2` per node (I = 0, 1, 2).
+
+---
+
 ## Alpha 3.9.9 (2026-11-28) — a refused upload no longer pauses the miner; validators check the held-out rule
 
 **Miner.** When the relay refuses every upload, the coordinator stops moving, and after 3 h the miner's

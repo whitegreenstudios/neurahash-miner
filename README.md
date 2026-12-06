@@ -64,12 +64,15 @@ plus its frozen known-answer vectors `neura_l1/shared_round_kat.json`) ship here
 set NEURAHASH_SHARED_ROUND=shadow
 python tools/sr_miner.py selftest
 python tools/neura_node.py plan
-python tools/neura_node.py genesis --fixture --out manifest.json --campaign try --run-tag try-1 --miners node-0=5090,node-1=4060,node-2=5090 --validators 3 --h-steps 3 --d-commit 120 --d-close 240 --grace 5 --close-wait 20 --closer-handover 60,400
+python tools/neura_node.py genesis --fixture --out manifest.json --campaign try --run-tag try-1 --miners node-0=5090,node-1=4060,node-2=5090,node-3=4060,node-4=5090,node-5=4060 --validators 6 --h-steps 3 --d-commit 120 --d-close 240 --grace 5 --close-wait 20 --closer-handover 60,400
 ```
 
 then one `python tools/neura_node.py run --manifest manifest.json --manifest-sha <MANIFEST_SHA printed above>
 --relay dir:RELAY --fixture --index I --workdir D:
-eura_node	ry-I --max-round 2` per node (I = 0, 1, 2).
+eura_node	ry-I --max-round 2` per node (I = 0 to 5).
+Genesis refuses a campaign that could never finalize (a closer hand-over campaign needs an odd number of
+eligible validators with enough left after the round's seats, e.g. 6 bound nodes); then
+`python tools/sr_miner.py verdict --rounds 2 <each node's miner and round folders>` should print `SR_NET_VERDICT GOOD`.
 
 ---
 

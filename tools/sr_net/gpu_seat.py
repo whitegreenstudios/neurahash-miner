@@ -3,10 +3,11 @@
 In R18 / R18-B the central driver built every start bundle, shipped it to both boxes and launched both seats. Here the
 miner builds its OWN bundle from what it derived (theta_r, its start state, SR.seat_rows) with
 start_bundle.bundle_from_job and runs the seat entry script as a local child process:
-    5090:  tools/shared_round_shadow/seat_runner.py   run --box 5090 --bundle DIR --out-dir DIR
-    4060:  tools/shared_round_shadow/sr18_seat4060.py run --box 4060 --bundle DIR --out-dir DIR   (A1 guards)
-Those scripts are not edited: fingerprint refusal, the runner's own --vram-cap (recipe vram_cap_gb, set before the
-first CUDA call), the RAM start floor and the 2 s floor watchdog all stay where they were.
+    tools/sr_seat.py run --box 5090|4060 --bundle DIR --out-dir DIR
+(PUBLIC 3.10.0: the public seat on the public GLM runner, glm-node/lib/runner/glm47_h1x_chain.py, for both card
+classes; the private build's R18 seat scripts are not shipped.) The seat keeps the fingerprint refusal, the vram_policy
+check of the recipe's vram_cap_gb, the runner's own --vram-cap (set before the first CUDA call), the RAM start floor
+and the 2 s floor watchdog.
 
 Before launch, the miner waits until no process matching `busy_patterns` holds the GPU (the owner's SRBMiner is
 stopped by its keeper once the HOLD file exists; this trainer never stops anything itself).
@@ -23,8 +24,8 @@ from shared_round_shadow import seat_adapter as SA
 from shared_round_shadow import start_bundle as SB
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SHADOW = os.path.join(os.path.dirname(HERE), "shared_round_shadow")
-ENTRY = {"5090": os.path.join(SHADOW, "seat_runner.py"), "4060": os.path.join(SHADOW, "sr18_seat4060.py")}
+PUBLIC_SEAT = os.path.join(os.path.dirname(HERE), "sr_seat.py")
+ENTRY = {"5090": PUBLIC_SEAT, "4060": PUBLIC_SEAT}           # PUBLIC 3.10.0 (see the module docstring)
 SEAT_TIMEOUT_S = {"5090": 3.5 * 3600, "4060": 5.5 * 3600}       # R18's registered seat timeouts
 
 

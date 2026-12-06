@@ -34,31 +34,49 @@ else runs (or that you run from the full node package).
 
 ---
 
-## Alpha 3.10.0 (2026-12-06) — the all-in-one node (test-only, default off): one program for miner, validator and round closer
+## Alpha 3.10.0 (2026-12-06) — the all-in-one node (test-only, default off): miner, validator and round closer in one program
 
-**What it is.** `tools/neura_node.py` is one supervisor that runs, on one PC, the pieces a coordinator used to
-run centrally: a **shared-round validator** that also takes its turn as the round's **closer** (the closer rotates
-between validators with a hand-over, so no single machine closes every round), the stage-S1 **light validator**,
-and a miner seat. `tools/sr_miner.py` is the shared-round protocol client it starts (miner, validator / closer,
-`genesis`, `precheck`, `selftest`). The round rules themselves (`neura_l1/shared_round.py`, an integer-only path,
-plus its frozen known-answer vectors `neura_l1/shared_round_kat.json`) ship here, so anyone can check a round.
+**What it is.** `tools/neura_node.py` is one supervisor that runs, on one PC, the jobs a central coordinator used
+to do, shared out by protocol:
+- **miner seat** — on an NVIDIA PC, `tools/sr_seat.py` trains the PC's seats of each shared round. It trains the
+  GLM-4.7-Flash LoRA adapter on the runner this repository already ships for the glm-node trial
+  (`glm-node/lib/runner/glm47_h1x_chain.py`, single-node mode, the public science-QA corpus), for H steps from the
+  round's start adapter and optimizer state. It uploads the update (`leaf = bf16(theta_r - theta_H)`) and its
+  commitments, and another miner re-runs the same seat as a replica to check it.
+- **shared-round validator and round closer** — receipts the seats, closes the round when it is this node's turn
+  (the closer rotates with a hand-over, so no single machine closes every round), re-derives every close, and votes.
+- **stage-S1 light validator** — re-checks the live coordinator's records without a model.
+
+`tools/sr_miner.py` is the protocol client the node starts. It also provides `genesis`, `precheck`, `selftest` and
+`verdict`. The round rules themselves ship here too: `neura_l1/shared_round.py`, an integer-only path that includes
+the payout lines of a committed round. Its frozen known-answer vectors are in `neura_l1/shared_round_kat.json`, so
+anyone can check a round.
 
 **Status — read this literally.**
 - **Test-only and default OFF.** Everything refuses unless `NEURAHASH_SHARED_ROUND=shadow`. It runs its own
   campaign on its own relay names and never touches the live GLM lane, the coordinator's chain or any payout.
   Nothing it does is merged into the live model and nothing is paid.
-- **Every start runs a self-test first** (`python tools/sr_miner.py selftest`): the shared-round integer path is
-  checked against the frozen vectors, and the node does not start on anything but `SHARED_ROUND_SELFTEST GO`.
-- **Validator in this public release = LIGHT only.** The full validator (re-scoring contributions on the CPU or
-  the GPU) needs the private coordinator code, so the node plans the light validator here and says why in its
-  plan. GPU validator votes are shadow-only (weight 0) everywhere, including the private build.
-- **No GPU miner seat in this public release.** The shared-round GPU seat drives a GLM training runner that is not
-  published; on a GPU PC the node plans no miner seat and says so. The numpy `--fixture` miner exists for CPU
-  tests. So, in public, the node is a validator + round closer, not yet a 3-in-1 miner.
+- **Every start runs a self-test first** (`python tools/sr_miner.py selftest`): the integer path is checked against
+  the frozen vectors, and the node does not start on anything but `SHARED_ROUND_SELFTEST GO`.
+- **The miner seat starts only when the hardware allows it**, under the same VRAM rule as the rest of NeuraHash
+  (`tools/vram_policy.py`):
+  - an 8 GB card runs the seat under the standing 6.5 GiB cap;
+  - a larger card must keep the owner's 8 GiB after the seat (checked again before every seat);
+  - a card in between gets no seat, and the plan says why.
+
+  The seat refuses rather than exceed its cap. It also refuses when this PC is not the determinism class the round
+  registered for it, or when its corpus does not prove the round's rows. It needs a glm-node install (the GLM files,
+  the expert packs, the corpus), named by `NEURAHASH_SEAT_CONFIG_DIR`, `NEURAHASH_SEAT_SHARD_DIR`,
+  `NEURAHASH_SEAT_PACK_DIR` and `NEURAHASH_SEAT_BASE_DATA`. Without them the node runs no miner seat and says so.
+- **Validator in this public release = LIGHT S1 validator.** The full S1 validator (re-scoring on CPU or GPU) needs
+  the private coordinator code, so the plan picks the light one and says why. GPU validator votes are shadow-only
+  (weight 0) everywhere, including the private build.
+- **Not yet run on a real GPU from this release.** The seat is tested on CPU with a stand-in for the runner (same
+  arguments, same row rule, same optimizer hooks). A first real-GPU seat is the next step, done by the operator.
 - The work directory holds the node's own signed round state; keep it on a durable drive (temp folders are
   refused).
 
-**Try it (CPU only, no network: a local directory stands in for the relay).**
+**Try it (CPU only, no network: a local directory stands in for the relay; the numpy `--fixture` miner).**
 
 ```
 set NEURAHASH_SHARED_ROUND=shadow
@@ -67,12 +85,26 @@ python tools/neura_node.py plan
 python tools/neura_node.py genesis --fixture --out manifest.json --campaign try --run-tag try-1 --miners node-0=5090,node-1=4060,node-2=5090,node-3=4060,node-4=5090,node-5=4060 --validators 6 --h-steps 3 --d-commit 120 --d-close 240 --grace 5 --close-wait 20 --closer-handover 60,400
 ```
 
-then one `python tools/neura_node.py run --manifest manifest.json --manifest-sha <MANIFEST_SHA printed above>
---relay dir:RELAY --fixture --index I --workdir D:
-eura_node	ry-I --max-round 2` per node (I = 0 to 5).
-Genesis refuses a campaign that could never finalize (a closer hand-over campaign needs an odd number of
-eligible validators with enough left after the round's seats, e.g. 6 bound nodes); then
-`python tools/sr_miner.py verdict --rounds 2 <each node's miner and round folders>` should print `SR_NET_VERDICT GOOD`.
+Then run one node per index I = 0 to 5:
+
+```
+python tools/neura_node.py run --manifest manifest.json --manifest-sha <MANIFEST_SHA printed above> --relay dir:RELAY --fixture --index I --workdir D:\neura_node\try-I --max-round 2
+```
+
+Genesis refuses a campaign that could never finalize (a closer hand-over campaign needs an odd number of eligible
+validators with enough left after the round's seats, e.g. 6 bound nodes). Afterwards,
+`python tools/sr_miner.py verdict --rounds 2 <each node's miner and round folders>` should print
+`SR_NET_VERDICT GOOD`.
+
+**A GPU campaign** (needs a glm-node install on each GPU PC; the operator runs genesis):
+
+```
+python tools/sr_seat.py recipe --out recipe.json
+python tools/sr_seat.py setup --box 5090 --out setup.json      (on each card class)
+python tools/sr_seat.py theta0 --out theta0.npz --recipe-json recipe.json
+python tools/neura_node.py genesis --theta0 theta0.npz --setup-json setup.json --recipe-json recipe.json ...
+python tools/neura_node.py run --manifest ... --theta0 theta0.npz --index I --box 5090 ...
+```
 
 ---
 

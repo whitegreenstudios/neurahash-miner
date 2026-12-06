@@ -91,6 +91,7 @@ SHIPPED_ENTRY_POINTS = {
     "tools/glm_s1_attester.py": "validator: docs/RUN_A_VALIDATOR.md, light mode",
     "tools/neura_node.py": "all-in-one node (3.10.0, test-only, NEURAHASH_SHARED_ROUND=shadow): README Alpha 3.10.0",
     "tools/sr_miner.py": "all-in-one node: the shared-round miner / validator / closer children, genesis, selftest",
+    "tools/sr_seat.py": "all-in-one node: the public GPU miner seat (sr_net.gpu_seat launches it; theta0 / setup / recipe)",
 }
 
 # Modules this tree does not ship ON PURPOSE, and the ONLY sites allowed to import them:
@@ -132,15 +133,11 @@ ABSENT_BY_DESIGN = {
             "UNGUARDED: the Intel cpu-repro self-check of the FULL CPU S1 validator; cmd_run runs it only when "
             "full_validator_available() is true, so the public build never reaches it",
     },
-    "seat_runner.py": {
-        ("tools/sr_net/gpu_seat.py", "<module>"):
-            "a path STRING (gpu_seat.ENTRY, the 5090 GPU seat entry, not shipped in 3.10.0); launched only by "
-            "SeatRunnerTrainer, which sr_miner builds for --trainer gpu; neura_node plans no GPU miner seat when "
-            "gpu_seat_entry() finds no entry file",
-    },
-    "sr18_seat4060.py": {
-        ("tools/sr_net/gpu_seat.py", "<module>"):
-            "a path STRING (gpu_seat.ENTRY, the 4060 GPU seat entry, not shipped in 3.10.0); same switch as seat_runner.py",
+    "glm47_h1x_chain.py": {
+        ("tools/sr_seat.py", "<module>"):
+            "NOT absent: glm-node/lib/runner/glm47_h1x_chain.py, the public GLM runner (sr_seat.DEFAULT_RUNNER), loaded "
+            "by path with importlib from a directory this walk does not search; glm-node/tests covers its imports and "
+            "test_sr_seat_default_runner_ships proves it is tracked",
     },
     "_shared_round_fixture": {
         ("tools/sr_miner.py", "cmd_genesis"):
@@ -994,14 +991,14 @@ def test_shared_round_fixture_ships_in_tests():
 def test_the_all_in_one_node_s_nested_imports_are_walked(tmp_path):
     """POSITIVE CONTROL for the 3.10.0 entry points (the 3.7.1 shape on the new code): tools/sr_net/gpu_lease.py and
     neura_l1/shared_round_selftest.py are imported ONLY inside functions (neura_node.cmd_run, sr_miner._lease,
-    neura_node.kat_selftest, sr_miner.cmd_selftest, sr_net.core.NodeBase.__init__). Remove them from a copy of the real
-    closure and the gate must report every one of those function-body sites."""
+    neura_node.kat_selftest, sr_miner.cmd_selftest, sr_net.core.NodeBase.__init__), and the seat imports AND launches
+    tools/sr_seat_child.py by file name. Remove them from a copy of the real closure (tools/sr_seat.py stays) and the gate must report every one of those sites."""
     real = _published()
-    entries = [e for e in ("tools/neura_node.py", "tools/sr_miner.py") if real.kind(e) == "file"]
-    if len(entries) != 2:
+    entries = [e for e in ("tools/neura_node.py", "tools/sr_miner.py", "tools/sr_seat.py") if real.kind(e) == "file"]
+    if len(entries) != 3:
         pytest.skip("the all-in-one node is not in this tree")
     reached, real_problems = _walk(real, entries)
-    gone = ("tools/sr_net/gpu_lease.py", "neura_l1/shared_round_selftest.py")
+    gone = ("tools/sr_net/gpu_lease.py", "neura_l1/shared_round_selftest.py", "tools/sr_seat_child.py")
     assert all(g in reached for g in gone), "the walk never reached the node's nested imports"
     for rel in reached:
         if rel in gone:
@@ -1010,9 +1007,23 @@ def test_the_all_in_one_node_s_nested_imports_are_walked(tmp_path):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copyfile(os.path.join(real.root, *rel.split("/")), dst)
     _, problems = _walk(_Tree(str(tmp_path)), entries)
-    new = {(p.file, p.where, p.missing.split(".")[-1]) for p in problems} - {
-        (p.file, p.where, p.missing.split(".")[-1]) for p in real_problems}
+    def last(name):                                     # a module's last dotted part; a launched file whole
+        return name if name.endswith(".py") else name.split(".")[-1]
+    new = {(p.file, p.where, last(p.missing)) for p in problems} - {(p.file, p.where, last(p.missing))
+                                                                     for p in real_problems}
     for site in (("tools/neura_node.py", "cmd_run", "gpu_lease"), ("tools/sr_miner.py", "_lease", "gpu_lease"),
                  ("tools/neura_node.py", "kat_selftest", "shared_round_selftest"),
-                 ("tools/sr_miner.py", "cmd_selftest", "shared_round_selftest")):
+                 ("tools/sr_miner.py", "cmd_selftest", "shared_round_selftest"),
+                 ("tools/sr_seat.py", "<module>", "sr_seat_child"), ("tools/sr_seat.py", "<module>", "sr_seat_child.py")):
         assert site in new, (site, sorted(new))
+
+
+def test_sr_seat_default_runner_ships():
+    """3.10.0: tools/sr_seat.py trains on glm-node/lib/runner/glm47_h1x_chain.py, loaded by path. Prove that file and
+    the glm-node modules it imports from its own directory tree are tracked (a fresh clone has them)."""
+    tracked = _git_tracked(_REPO)
+    if tracked is None:
+        pytest.skip("not a git checkout")
+    for rel in ("tools/sr_seat.py", "glm-node/lib/runner/glm47_h1x_chain.py", "glm-node/lib/lmbwd_core.py",
+                "glm-node/lib/wan_gradient_chain_ckpt.py"):
+        assert rel in tracked, rel

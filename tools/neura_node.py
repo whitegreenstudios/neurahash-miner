@@ -194,15 +194,15 @@ def require_shadow():
 
 
 # ---------------------------------------------------------------------------------------------- public build
-# The PUBLIC miner repo ships this supervisor without the private coordinator code. Two node parts depend on code it
-# does not ship, and the plan must not start them there (public release 3.10.0):
+# The PUBLIC miner repo ships this supervisor without the private coordinator code (public release 3.10.0):
 #   * the FULL S1 validator (GPU or CPU re-score) needs tools/sharddiloco_glm_coordinator.py; detected exactly as
 #     tools/glm_s1_attester.py's coordinator_available() does, so the public build plans the LIGHT validator;
-#   * the shared-round GPU miner seat runs tools/shared_round_shadow/seat_runner.py (5090) / sr18_seat4060.py (4060),
-#     which drive the GLM seat runner; the public build does not ship them, so it plans no GPU miner seat.
+#   * the shared-round GPU miner seat is sr_net.gpu_seat.ENTRY (public: tools/sr_seat.py on the public GLM runner);
+#     the plan starts a miner seat only when that entry exists AND its configuration is complete on this PC
+#     (gpu_seat_status), and says why not otherwise.
 PUBLIC_LIGHT_ONLY = ("public build: the full S1 validator (GPU or CPU re-score) needs the private coordinator code; "
                      "LIGHT validator only (docs/RUN_A_VALIDATOR.md)")
-PUBLIC_NO_SEAT = ("public build: the shared-round GPU miner seat (%s) is not shipped in this release: no miner seat")
+PUBLIC_NO_SEAT = ("the shared-round GPU miner seat (%s) is not in this tree: no miner seat")
 
 
 def full_validator_available():
@@ -216,6 +216,19 @@ def gpu_seat_entry(box):
     from sr_net.gpu_seat import ENTRY
     path = ENTRY.get(box)
     return path if path and os.path.isfile(path) else None
+
+
+def gpu_seat_status(box, environ=None):
+    """True = this PC can run the GPU miner seat; False = the seat entry is not in this tree; else the reason the
+    seat is not configured here (tools/sr_seat.py config_problems: runner, GLM config / packs, base corpus)."""
+    entry = gpu_seat_entry(box)
+    if entry is None:
+        return False
+    if os.path.basename(entry) != "sr_seat.py":
+        return True                                     # the private build's seat scripts carry their own profiles
+    import sr_seat
+    probs = sr_seat.config_problems(sr_seat.seat_config(environ))
+    return True if not probs else "GPU miner seat not configured: %s" % "; ".join(probs)
 
 
 # ---------------------------------------------------------------------------------------------- profile
@@ -530,7 +543,8 @@ def plan(p, *, agreement=None, gpu_selfcheck_ok=None, cpu_repro_ok=None, want="a
     """The node's children for this box. Pure: every probe result comes in as an argument (tests use fakes).
     want: auto | gpu | cpu | light (force a tier; a forced tier that is not available falls through, logged).
     full_validator / gpu_seat: whether this tree has the full S1 validator / the GPU miner seat (False in the public
-    build: full_validator_available(), gpu_seat_entry()); False -> light validator / no GPU miner seat, with a reason."""
+    build: full_validator_available(); gpu_seat_status() gives True, False or a reason string); not True -> light
+    validator / no GPU miner seat, with the reason."""
     reasons = []
     if not full_validator:
         reasons.append(PUBLIC_LIGHT_ONLY)
@@ -548,8 +562,8 @@ def plan(p, *, agreement=None, gpu_selfcheck_ok=None, cpu_repro_ok=None, want="a
             OWNER_VRAM_GIB, "room_gib": None if small else room, "seat_gib": round(seat_fp, 2),
             "validator_gib": round(val_fp, 2), "margin_gib": VRAM_MARGIN_GIB, "small_card": small}
     miner = None
-    if p.gpu_name and not gpu_seat:
-        reasons.append(PUBLIC_NO_SEAT % "tools/shared_round_shadow/seat_runner.py, sr18_seat4060.py")
+    if p.gpu_name and gpu_seat is not True:
+        reasons.append(PUBLIC_NO_SEAT % "sr_net.gpu_seat.ENTRY" if gpu_seat is False else str(gpu_seat))
     elif p.gpu_name:
         if small:
             miner = {"device": "cuda", "vram_cap_gib": SMALL_CARD_CAP_GIB, "gpu_class": p.gpu_class}
@@ -1200,7 +1214,7 @@ def cmd_plan(a):
     ok = True if getattr(a, "assume_selfchecks", False) else None      # dry run: "if the self-checks pass"
     pl = plan(p, agreement=rec, gpu_selfcheck_ok=ok, cpu_repro_ok=ok, want=a.want,
               validator_gpu_gib=validator_gpu_footprint(extra, bool(p.gpu_name) and is_small_card(p.gpu_total_gib)),
-              full_validator=full_validator_available(), gpu_seat=gpu_seat_entry(getattr(a, "box", "5090")) is not None)
+              full_validator=full_validator_available(), gpu_seat=gpu_seat_status(getattr(a, "box", "5090")))
     _say(json.dumps(pl, indent=1, sort_keys=True))
     return 0
 
@@ -1283,7 +1297,7 @@ def cmd_run(a, *, spawn=None, profile=None, selftests=None, tree=None, vram_read
         _say("NEURA_NODE_EXIT NO-START --gpu-votes %s: %s" % (a.gpu_votes, why))
         return 7
     full_ok = full_validator_available()
-    seat_ok = gpu_seat_entry(a.box) is not None
+    seat_ok = gpu_seat_status(a.box) if not a.fixture else True
     if not full_ok:
         _say("[node] %s" % PUBLIC_LIGHT_ONLY)
     gpu_ok = None

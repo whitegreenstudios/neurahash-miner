@@ -1743,23 +1743,60 @@ def test_validator_only_node_gets_no_miner_even_with_a_gpu():
 
 
 # ============================================================================== PUBLIC 3.10.0: the public build's plan
-def test_public_build_plans_light_validator_and_no_gpu_seat():
-    """This tree is the PUBLIC miner: no private coordinator (full S1 validator) and no GPU seat entry. Even with a
-    valid agreement record and passing self-checks the plan is: no GPU miner seat, LIGHT validator, both reasons said."""
+SEAT_ENV = ("NEURAHASH_SEAT_RUNNER", "NEURAHASH_SEAT_CONFIG_DIR", "NEURAHASH_SEAT_PACK_DIR", "NEURAHASH_SEAT_BASE_DATA",
+            "NEURAHASH_SEAT_PROFILE")
+
+
+def _seat_env(tmp_path, monkeypatch):
+    for k in SEAT_ENV:
+        monkeypatch.delenv(k, raising=False)
+    (tmp_path / "cfg").mkdir()
+    (tmp_path / "packs").mkdir()
+    (tmp_path / "corpus.jsonl").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("NEURAHASH_SEAT_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("NEURAHASH_SEAT_PACK_DIR", str(tmp_path / "packs"))
+    monkeypatch.setenv("NEURAHASH_SEAT_BASE_DATA", str(tmp_path / "corpus.jsonl"))
+
+
+def test_public_build_has_light_validator_and_the_public_seat(tmp_path, monkeypatch):
+    """This tree is the PUBLIC miner: no private coordinator (full S1 validator); the GPU seat entry is the public
+    tools/sr_seat.py, which the plan uses only once its paths are configured on this PC."""
     assert NN.full_validator_available() is False
-    assert NN.gpu_seat_entry("5090") is None and NN.gpu_seat_entry("4060") is None
+    assert os.path.basename(NN.gpu_seat_entry("5090")) == "sr_seat.py" == os.path.basename(NN.gpu_seat_entry("4060"))
+    for k in SEAT_ENV:
+        monkeypatch.delenv(k, raising=False)
+    why = NN.gpu_seat_status("5090")
+    assert isinstance(why, str) and why.startswith("GPU miner seat not configured") and "NEURAHASH_SEAT_PACK_DIR" in why
+    _seat_env(tmp_path, monkeypatch)
+    assert NN.gpu_seat_status("5090") is True and NN.gpu_seat_status("4060") is True
     pl = NN.plan(prof(gpu_total_gib=T5090, gpu_used_gib=0.3), agreement=GOOD_AGREE, gpu_selfcheck_ok=True,
-                 cpu_repro_ok=True, full_validator=False, gpu_seat=False)
+                 cpu_repro_ok=True, full_validator=False, gpu_seat=why)
     assert pl["miner"] is None and pl["validator"]["mode"] == "light" and pl["validator"]["device"] == "cpu"
-    assert NN.PUBLIC_LIGHT_ONLY in pl["reasons"] and any(r.startswith("public build: the shared-round GPU miner seat")
-                                                         for r in pl["reasons"])
-    # positive control: the same box with both parts present plans the GPU path (the planner is unchanged)
+    assert NN.PUBLIC_LIGHT_ONLY in pl["reasons"] and why in pl["reasons"]
+    gone = NN.plan(prof(gpu_total_gib=T5090, gpu_used_gib=0.3), full_validator=False, gpu_seat=False)
+    assert gone["miner"] is None and any("not in this tree" in r for r in gone["reasons"])
+    # positive control: the same box with both parts present plans the GPU validator (the planner is unchanged)
     full = NN.plan(prof(gpu_total_gib=T5090, gpu_used_gib=0.3), agreement=GOOD_AGREE, gpu_selfcheck_ok=True,
                    cpu_repro_ok=True)
     assert full["miner"] is not None and full["validator"]["device"] == "cuda"
 
 
-def test_public_build_run_starts_light_attester_and_runs_no_gpu_or_cpu_full_selfcheck(tmp_path, capsys):
+def test_public_plan_starts_the_miner_seat_when_the_card_allows_and_refuses_below_the_budget():
+    pub = dict(full_validator=False, gpu_seat=True)
+    big = NN.plan(prof(gpu_total_gib=T5090, gpu_used_gib=0.3), **pub)
+    assert big["miner"] == {"device": "cuda", "vram_cap_gib": NN.MINER_SEAT_GIB, "gpu_class": "rtx5090"}
+    assert big["validator"]["mode"] == "light"
+    small = NN.plan(prof(gpu_name="NVIDIA GeForce RTX 4060", gpu_total_gib=8.0, gpu_used_gib=0.4), **pub)
+    assert small["miner"]["vram_cap_gib"] == NN.SMALL_CARD_CAP_GIB and small["validator"]["mode"] == "light"
+    mid = NN.plan(prof(gpu_name="NVIDIA GeForce RTX 3060", gpu_total_gib=12.0, gpu_used_gib=0.5), **pub)
+    assert mid["miner"] is None and any(r.startswith("owner share") for r in mid["reasons"])   # 12 - 8 - 0.5 < seat
+    busy = NN.plan(prof(gpu_total_gib=T5090, gpu_used_gib=17.0), **pub)
+    assert busy["miner"] is None                                    # others hold too much: the owner's 8 GiB wins
+
+
+def test_public_build_run_starts_light_attester_and_runs_no_gpu_or_cpu_full_selfcheck(tmp_path, capsys, monkeypatch):
+    for k in SEAT_ENV:
+        monkeypatch.delenv(k, raising=False)                       # the seat is not configured on this PC
     agr = tmp_path / "agr"
     agr.mkdir()
     (agr / "rtx5090.json").write_text(json.dumps(GOOD_AGREE), encoding="utf-8")
@@ -1779,7 +1816,8 @@ def test_public_build_run_starts_light_attester_and_runs_no_gpu_or_cpu_full_self
     pl = json.load(open(str(tmp_path / "w" / "plan.json"), encoding="utf-8"))
     assert pl["validator"]["mode"] == "light" and pl["miner"] is None
     names = sorted(p.sp.name for p in procs)
-    assert names == ["attester", "round"]                          # no miner child: the GPU seat is not shipped
+    assert names == ["attester", "round"]                          # no miner child: the seat is not configured
+    assert any(r.startswith("GPU miner seat not configured") for r in pl["reasons"])
     (att_p,) = [p for p in procs if p.sp.name == "attester"]
     assert att_p.sp.argv[1].endswith("glm_s1_attester.py") and att_p.sp.argv[2:5] == ["--mode", "light", "--no-publish"]
     assert NN.PUBLIC_LIGHT_ONLY in capsys.readouterr().out
@@ -1789,3 +1827,20 @@ def test_public_build_gpu_validator_child_refuses(monkeypatch, capsys):
     monkeypatch.setenv("NEURAHASH_SHARED_ROUND", "shadow")
     assert NN.main(["gpu-validator-child", "--", "--mode", "full"]) == 2
     assert "REFUSED: public build" in capsys.readouterr().out
+
+
+def test_public_build_run_starts_the_gpu_miner_seat_child_when_configured(tmp_path, capsys, monkeypatch):
+    (tmp_path / "seat").mkdir()
+    _seat_env(tmp_path / "seat", monkeypatch)
+    a = NN.parse_args(["run", "--manifest", "m.json", "--manifest-sha", "s", "--relay", "dir:x", "--workdir",
+                       str(tmp_path / "w"), "--index", "0", "--tick", "0", "--allow-temp-workdir"])
+    procs = []
+    rc = NN.cmd_run(a, spawn=lambda sp: procs.append(FakeProc(sp, 1)) or procs[-1],
+                    profile=prof(gpu_total_gib=T5090, gpu_used_gib=0.3),
+                    selftests={"kat": lambda: (True, "SHARED_ROUND_SELFTEST GO x")})
+    assert rc == 0
+    (m,) = [p for p in procs if p.sp.name == "miner"]
+    assert "--trainer" in m.sp.argv and m.sp.argv[m.sp.argv.index("--trainer") + 1] == "gpu" and m.sp.gpu
+    assert "--owner-share-seat-gib" in m.sp.argv                   # >= 9 GiB card: the owner's 8 GiB is checked per seat
+    pl = json.load(open(str(tmp_path / "w" / "plan.json"), encoding="utf-8"))
+    assert pl["miner"]["device"] == "cuda" and pl["validator"]["mode"] == "light"

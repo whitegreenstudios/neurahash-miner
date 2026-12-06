@@ -34,6 +34,40 @@ else runs (or that you run from the full node package).
 
 ---
 
+## Alpha 3.9.9 (2026-11-28) — a refused upload no longer pauses the miner; validators check the held-out rule
+
+**Miner.** When the relay refuses every upload, the coordinator stops moving, and after 3 h the miner's
+"lane looks dead" guard used to pause training — which also stopped it retrying the upload, so the
+lane could not recover until every miner was restarted by hand (this happened on 2026-11-27, when the
+relay's name pool filled up and every upload got HTTP 507). Now, while your own latest upload stands
+refused (or times out), the miner keeps its best round and re-sends it with backoff instead of going
+silent; it trains no new round meanwhile, so your GPU idles, and it prints "YOUR UPLOADS ARE BEING
+REFUSED" with the relay's reason. It resumes by itself once the relay accepts again. A lane that is quiet with no refusal still pauses as
+before.
+
+**Validator.** The light validator now also checks the coordinator's signed held-out numbers against
+its own rule: a held-out veto needs the candidate's held-out loss above the floor plus the tolerance,
+and an accept needs it at or below. Its attestation carries those numbers (as integers). Records
+without them attest byte-identically to 3.9.8.
+
+---
+
+## Alpha 3.9.8 (2026-11-27) — run a validator: the stage-S1 light validator ships here
+
+**Run a validator: see [docs/RUN_A_VALIDATOR.md](docs/RUN_A_VALIDATOR.md).** The project is removing
+its single trusted coordinator, and stage S1 needs validators that are not on the project's own PCs.
+`tools/glm_s1_attester.py --mode light` runs from a fresh clone of this repository with no model, no
+torch and no GPU (about 90 MB of RAM, `pip install numpy eth-account`). For every coordinator event it
+re-checks the coordinator's signed publish audit and its hash chain, the signed gate decision, the
+model-root link, rewritten or removed records, and publishes one verdict signed by your own key.
+Nothing is enforced yet: S1 only records whether independent validators agree.
+
+This repository ships **light mode only**. `--mode full` re-scores contributions and needs the
+private coordinator code; here it refuses with a message and exits. The client-half note below
+still holds for the coordinator, the ledger and the reward economics.
+
+---
+
 ## GLM training node — engineering trial (`glm-node/`, 2026-10-15)
 
 A separate, self-contained folder for running one **node of a GLM-4.7-Flash DiLoCo training run** together with

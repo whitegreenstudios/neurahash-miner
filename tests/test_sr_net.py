@@ -584,7 +584,7 @@ def test_five_separate_os_processes_no_central_driver_identical_chains(tmp_path)
                          encoding="utf-8", errors="replace", timeout=120)
     assert off.returncode == 2 and "REFUSED" in off.stdout              # default OFF
     lan = subprocess.run([sys.executable, cli, "validator", "--test-key", "validator-0", "--workdir", dirs[2],
-                          "--manifest", man, "--manifest-sha", sha, "--relay", "http://192.168.23.38:8710"],
+                          "--manifest", man, "--manifest-sha", sha, "--relay", "http://192.168.1.10:8710"],
                          env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=120)
     assert lan.returncode != 0 and "WAN-only" in (lan.stdout + lan.stderr)
 

@@ -407,9 +407,13 @@ def test_t8_payout_lines_exact():
 def test_t10_default_off_and_no_gpu(monkeypatch):
     env = {k: v for k, v in os.environ.items() if k != SR.MODE_ENV}
     env["CUDA_VISIBLE_DEVICES"] = "-1"
+    # PUBLIC 3.10.0: the lane / payout modules of the private list are not shipped; import those this tree has
+    # (pool_allreduce always: the shared round's only neura_l1 import at load).
+    mods = [m for m in ("glm_lane_step", "lane_payout_rule", "glm_payout", "canary_l1", "pool_allreduce")
+            if os.path.isfile(os.path.join(ROOT, "neura_l1", m + ".py"))]
+    assert "pool_allreduce" in mods
     code = ("import sys; sys.path.insert(0, %r);"
-            "import neura_l1.glm_lane_step, neura_l1.lane_payout_rule, neura_l1.glm_payout, neura_l1.canary_l1,"
-            " neura_l1.pool_allreduce;"
+            "import " + ", ".join("neura_l1." + m for m in mods) + ";"
             "print('LEAK' if 'neura_l1.shared_round' in sys.modules else 'CLEAN')") % ROOT
     r = subprocess.run([PY, "-c", code], capture_output=True, text=True, encoding="utf-8", env=env, timeout=120)
     assert r.returncode == 0, r.stderr[-2000:]

@@ -27,7 +27,9 @@ from neura_l1 import shared_round as SR  # noqa: E402
 
 D_IN, HID, D_OUT, RANK = 64, 32, 8, 8
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CORPUS = os.path.join(ROOT, "corpus_data", "english.txt")
+# PUBLIC MINER (3.10.0): the public repo has no corpus_data/. tests/fixtures/shared_round_english.txt is the exact
+# prefix of corpus_data/english.txt this fixture reads (through its 4000th row), so every row is byte-identical.
+CORPUS = os.path.join(ROOT, "tests", "fixtures", "shared_round_english.txt")
 FINAL_REF = "ab" * 32            # stands for an already finalized lane-step hash
 
 

@@ -6,6 +6,7 @@ closer killed mid-round (hand-over, deterministic outcome) and before the header
 votes on a round its own miner contributes to; flag-off byte identity against the f23ee97 sr_net; the KAT GO line;
 and N separate OS processes of neura_node.py reaching identical chains.
 """
+import importlib.util
 import json
 import os
 import subprocess
@@ -1371,7 +1372,10 @@ def test_runtime_guard_stops_only_the_gpu_validator_when_the_owner_share_drops(t
     assert g2.check() is None and "failed twice" in g2.check()
 
 
-def test_cmd_run_plans_the_12_04_box_without_concurrency_and_arms_the_guard(tmp_path, capsys):
+def test_cmd_run_plans_the_12_04_box_without_concurrency_and_arms_the_guard(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(NN, "full_validator_available", lambda: True)   # PUBLIC 3.10.0: simulate a tree WITH the
+    # private coordinator (the GPU validator path stays in the code; the public build plans light, see
+    # test_public_build_plans_light_validator_and_no_gpu_seat)
     agr = tmp_path / "agr"
     agr.mkdir()
     (agr / "rtx5090.json").write_text(json.dumps(GOOD_AGREE), encoding="utf-8")
@@ -1398,6 +1402,9 @@ def _rows(path, rows):
                                                                            "base_val": 8.0}}) + "\n")
 
 
+@pytest.mark.skipif(importlib.util.find_spec("glm_s1_gpu_agreement") is None,
+                    reason="PUBLIC 3.10.0: GpuShadow compares rows with glm_s1_gpu_agreement (the private GPU "
+                    "agreement tool, not shipped); the GPU validator it shadows never starts in the public build")
 def test_gpu_verdict_outside_tolerance_changes_nothing(tmp_path):
     """2026-12-04 event 1069: the 5090 GPU row sat |d gain| 3.11e-6 / |d z| 0.105 from the CPU row (tolerance 3e-6 /
     0.1), decision unchanged (z-veto both). In shadow mode that is recorded and changes nothing."""
@@ -1461,6 +1468,9 @@ def test_gpu_shadow_tau_order_record_then_registered_then_cpu_rule():
     assert NN.gpu_shadow_tau(None, "") == (NN.GPU_SHADOW_TAU, "CPU rule")
 
 
+@pytest.mark.skipif(importlib.util.find_spec("glm_s1_gpu_agreement") is None,
+                    reason="PUBLIC 3.10.0: GpuShadow compares rows with glm_s1_gpu_agreement (the private GPU "
+                    "agreement tool, not shipped); the GPU validator it shadows never starts in the public build")
 def test_event_1069_is_within_the_rtx5090_tolerance_but_still_reported_against_the_cpu_rule(tmp_path):
     cpu, gpu = str(tmp_path / "cpu.jsonl"), str(tmp_path / "gpu.jsonl")
     _rows(cpu, [(1068, 1.0e-5, 1.2, "commit"), (1069, -2.0e-5, 3.40, "z-veto"), (1070, 1.0e-5, 1.0, "commit")])
@@ -1483,6 +1493,9 @@ def test_event_1069_is_within_the_rtx5090_tolerance_but_still_reported_against_t
     assert sh2.update() == [] and sh2.summary["outside_cpu_rule_events"] == [1069, 1070]   # resume keeps both
 
 
+@pytest.mark.skipif(importlib.util.find_spec("glm_s1_gpu_agreement") is None,
+                    reason="PUBLIC 3.10.0: GpuShadow compares rows with glm_s1_gpu_agreement (the private GPU "
+                    "agreement tool, not shipped); the GPU validator it shadows never starts in the public build")
 def test_a_tolerance_never_hides_a_decision_flip(tmp_path):
     cpu, gpu = str(tmp_path / "cpu.jsonl"), str(tmp_path / "gpu.jsonl")
     _rows(cpu, [(1069, -2.0e-5, 3.40, "z-veto")])
@@ -1532,7 +1545,13 @@ def test_gpu_votes_count_refuses_to_start_and_shadow_is_the_default(tmp_path, ca
     assert rc == 7 and spawned == [] and "NO-START --gpu-votes count" in capsys.readouterr().out
 
 
-def test_cmd_run_records_gpu_shadow_evidence_without_touching_the_child(tmp_path, capsys):
+@pytest.mark.skipif(importlib.util.find_spec("glm_s1_gpu_agreement") is None,
+                    reason="PUBLIC 3.10.0: GpuShadow compares rows with glm_s1_gpu_agreement (the private GPU "
+                    "agreement tool, not shipped); the GPU validator it shadows never starts in the public build")
+def test_cmd_run_records_gpu_shadow_evidence_without_touching_the_child(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(NN, "full_validator_available", lambda: True)   # PUBLIC 3.10.0: simulate a tree WITH the
+    # private coordinator (the GPU validator path stays in the code; the public build plans light, see
+    # test_public_build_plans_light_validator_and_no_gpu_seat)
     agr = tmp_path / "agr"
     agr.mkdir()
     (agr / "rtx5090.json").write_text(json.dumps(GOOD_AGREE), encoding="utf-8")
@@ -1721,3 +1740,52 @@ def test_validator_only_node_gets_no_miner_even_with_a_gpu():
     if os.path.exists(p):
         with open(p, encoding="ascii") as f:
             assert sorted(json.load(f)["node_bindings"]) == sorted(addrs[:2])
+
+
+# ============================================================================== PUBLIC 3.10.0: the public build's plan
+def test_public_build_plans_light_validator_and_no_gpu_seat():
+    """This tree is the PUBLIC miner: no private coordinator (full S1 validator) and no GPU seat entry. Even with a
+    valid agreement record and passing self-checks the plan is: no GPU miner seat, LIGHT validator, both reasons said."""
+    assert NN.full_validator_available() is False
+    assert NN.gpu_seat_entry("5090") is None and NN.gpu_seat_entry("4060") is None
+    pl = NN.plan(prof(gpu_total_gib=T5090, gpu_used_gib=0.3), agreement=GOOD_AGREE, gpu_selfcheck_ok=True,
+                 cpu_repro_ok=True, full_validator=False, gpu_seat=False)
+    assert pl["miner"] is None and pl["validator"]["mode"] == "light" and pl["validator"]["device"] == "cpu"
+    assert NN.PUBLIC_LIGHT_ONLY in pl["reasons"] and any(r.startswith("public build: the shared-round GPU miner seat")
+                                                         for r in pl["reasons"])
+    # positive control: the same box with both parts present plans the GPU path (the planner is unchanged)
+    full = NN.plan(prof(gpu_total_gib=T5090, gpu_used_gib=0.3), agreement=GOOD_AGREE, gpu_selfcheck_ok=True,
+                   cpu_repro_ok=True)
+    assert full["miner"] is not None and full["validator"]["device"] == "cuda"
+
+
+def test_public_build_run_starts_light_attester_and_runs_no_gpu_or_cpu_full_selfcheck(tmp_path, capsys):
+    agr = tmp_path / "agr"
+    agr.mkdir()
+    (agr / "rtx5090.json").write_text(json.dumps(GOOD_AGREE), encoding="utf-8")
+    att = tmp_path / "att.json"
+    att.write_text(json.dumps(["--campaign", "ab" * 8]))
+
+    def never(*_a):
+        raise AssertionError("a full-validator self-check ran in the public build")
+    a = NN.parse_args(["run", "--manifest", "m.json", "--manifest-sha", "s", "--relay", "dir:x", "--workdir",
+                       str(tmp_path / "w"), "--index", "0", "--tick", "0", "--allow-temp-workdir", "--agreement-dir",
+                       str(agr), "--attester-args", str(att)])
+    procs = []
+    rc = NN.cmd_run(a, spawn=lambda sp: procs.append(FakeProc(sp, 1)) or procs[-1],
+                    profile=prof(gpu_total_gib=T5090, gpu_used_gib=0.3, cpu_vendor="intel"),
+                    selftests={"kat": lambda: (True, "SHARED_ROUND_SELFTEST GO x"), "gpu": never, "cpu": never})
+    assert rc == 0
+    pl = json.load(open(str(tmp_path / "w" / "plan.json"), encoding="utf-8"))
+    assert pl["validator"]["mode"] == "light" and pl["miner"] is None
+    names = sorted(p.sp.name for p in procs)
+    assert names == ["attester", "round"]                          # no miner child: the GPU seat is not shipped
+    (att_p,) = [p for p in procs if p.sp.name == "attester"]
+    assert att_p.sp.argv[1].endswith("glm_s1_attester.py") and att_p.sp.argv[2:5] == ["--mode", "light", "--no-publish"]
+    assert NN.PUBLIC_LIGHT_ONLY in capsys.readouterr().out
+
+
+def test_public_build_gpu_validator_child_refuses(monkeypatch, capsys):
+    monkeypatch.setenv("NEURAHASH_SHARED_ROUND", "shadow")
+    assert NN.main(["gpu-validator-child", "--", "--mode", "full"]) == 2
+    assert "REFUSED: public build" in capsys.readouterr().out

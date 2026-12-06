@@ -193,6 +193,31 @@ def require_shadow():
     return True
 
 
+# ---------------------------------------------------------------------------------------------- public build
+# The PUBLIC miner repo ships this supervisor without the private coordinator code. Two node parts depend on code it
+# does not ship, and the plan must not start them there (public release 3.10.0):
+#   * the FULL S1 validator (GPU or CPU re-score) needs tools/sharddiloco_glm_coordinator.py; detected exactly as
+#     tools/glm_s1_attester.py's coordinator_available() does, so the public build plans the LIGHT validator;
+#   * the shared-round GPU miner seat runs tools/shared_round_shadow/seat_runner.py (5090) / sr18_seat4060.py (4060),
+#     which drive the GLM seat runner; the public build does not ship them, so it plans no GPU miner seat.
+PUBLIC_LIGHT_ONLY = ("public build: the full S1 validator (GPU or CPU re-score) needs the private coordinator code; "
+                     "LIGHT validator only (docs/RUN_A_VALIDATOR.md)")
+PUBLIC_NO_SEAT = ("public build: the shared-round GPU miner seat (%s) is not shipped in this release: no miner seat")
+
+
+def full_validator_available():
+    """True when the private coordinator code is importable (the private repo), as glm_s1_attester.py checks it."""
+    import importlib.util
+    return importlib.util.find_spec("sharddiloco_glm_coordinator") is not None
+
+
+def gpu_seat_entry(box):
+    """The shared-round GPU seat entry script for `box` (sr_net.gpu_seat.ENTRY), or None when this tree lacks it."""
+    from sr_net.gpu_seat import ENTRY
+    path = ENTRY.get(box)
+    return path if path and os.path.isfile(path) else None
+
+
 # ---------------------------------------------------------------------------------------------- profile
 @dataclass
 class Profile:
@@ -501,10 +526,14 @@ def gpu_budget(p):
 
 
 def plan(p, *, agreement=None, gpu_selfcheck_ok=None, cpu_repro_ok=None, want="auto", miner_seat_gib=MINER_SEAT_GIB,
-         validator_gpu_gib=None):
+         validator_gpu_gib=None, full_validator=True, gpu_seat=True):
     """The node's children for this box. Pure: every probe result comes in as an argument (tests use fakes).
-    want: auto | gpu | cpu | light (force a tier; a forced tier that is not available falls through, logged)."""
+    want: auto | gpu | cpu | light (force a tier; a forced tier that is not available falls through, logged).
+    full_validator / gpu_seat: whether this tree has the full S1 validator / the GPU miner seat (False in the public
+    build: full_validator_available(), gpu_seat_entry()); False -> light validator / no GPU miner seat, with a reason."""
     reasons = []
+    if not full_validator:
+        reasons.append(PUBLIC_LIGHT_ONLY)
     small, budget = gpu_budget(p)
     # fix 1 (owner 2026-12-05): the owner's 8 GiB on a >= 9 GiB card is counted against EVERYTHING on the card: what
     # other processes hold at plan time (p.gpu_used_gib, desktop included) + each of our tenants at its MEASURED
@@ -519,7 +548,9 @@ def plan(p, *, agreement=None, gpu_selfcheck_ok=None, cpu_repro_ok=None, want="a
             OWNER_VRAM_GIB, "room_gib": None if small else room, "seat_gib": round(seat_fp, 2),
             "validator_gib": round(val_fp, 2), "margin_gib": VRAM_MARGIN_GIB, "small_card": small}
     miner = None
-    if p.gpu_name:
+    if p.gpu_name and not gpu_seat:
+        reasons.append(PUBLIC_NO_SEAT % "tools/shared_round_shadow/seat_runner.py, sr18_seat4060.py")
+    elif p.gpu_name:
         if small:
             miner = {"device": "cuda", "vram_cap_gib": SMALL_CARD_CAP_GIB, "gpu_class": p.gpu_class}
         elif room >= seat_fp + VRAM_MARGIN_GIB:
@@ -533,7 +564,7 @@ def plan(p, *, agreement=None, gpu_selfcheck_ok=None, cpu_repro_ok=None, want="a
     cpu_repro = "strict-scalar" if p.cpu_vendor == "intel" else "off"
     threads = max(1, min(4, p.cores // 2))
     v = None
-    if want in ("auto", "gpu") and p.gpu_name:
+    if want in ("auto", "gpu") and p.gpu_name and full_validator:
         ok, why = agreement_ok(agreement, p.gpu_class)
         if not ok:
             reasons.append("GPU validator off: %s" % why)
@@ -566,7 +597,7 @@ def plan(p, *, agreement=None, gpu_selfcheck_ok=None, cpu_repro_ok=None, want="a
                 reasons.append("GPU validator off: card %.2f - others %.2f - owner %.1f leaves %.2f < validator %.2f "
                                "(measured, +%.1f margin)" % (p.gpu_total_gib, others, OWNER_VRAM_GIB, room, val_fp,
                                                              VRAM_MARGIN_GIB))
-    if v is None and want in ("auto", "gpu", "cpu"):
+    if v is None and want in ("auto", "gpu", "cpu") and full_validator:
         if p.ram_total_gib < FULL_CPU_MIN_TOTAL_GIB or p.ram_avail_gib < FULL_CPU_MIN_AVAIL_GIB:
             reasons.append("CPU full off: RAM %.1f GiB total / %.1f avail < %.0f / %.0f" % (
                 p.ram_total_gib, p.ram_avail_gib, FULL_CPU_MIN_TOTAL_GIB, FULL_CPU_MIN_AVAIL_GIB))
@@ -1168,7 +1199,8 @@ def cmd_plan(a):
             extra = [str(x) for x in json.load(f)]
     ok = True if getattr(a, "assume_selfchecks", False) else None      # dry run: "if the self-checks pass"
     pl = plan(p, agreement=rec, gpu_selfcheck_ok=ok, cpu_repro_ok=ok, want=a.want,
-              validator_gpu_gib=validator_gpu_footprint(extra, bool(p.gpu_name) and is_small_card(p.gpu_total_gib)))
+              validator_gpu_gib=validator_gpu_footprint(extra, bool(p.gpu_name) and is_small_card(p.gpu_total_gib)),
+              full_validator=full_validator_available(), gpu_seat=gpu_seat_entry(getattr(a, "box", "5090")) is not None)
     _say(json.dumps(pl, indent=1, sort_keys=True))
     return 0
 
@@ -1209,6 +1241,9 @@ def cmd_record_agreement(a):
 
 
 def cmd_gpu_validator_child(rest):
+    if not full_validator_available():
+        _say("REFUSED: " + PUBLIC_LIGHT_ONLY)
+        return 2
     import torch
     flags = apply_gpu_numerics(torch, os.environ)
     _say("[node] GPU validator numerics %s" % json.dumps(flags, sort_keys=True))
@@ -1247,8 +1282,12 @@ def cmd_run(a, *, spawn=None, profile=None, selftests=None, tree=None, vram_read
     if why:
         _say("NEURA_NODE_EXIT NO-START --gpu-votes %s: %s" % (a.gpu_votes, why))
         return 7
+    full_ok = full_validator_available()
+    seat_ok = gpu_seat_entry(a.box) is not None
+    if not full_ok:
+        _say("[node] %s" % PUBLIC_LIGHT_ONLY)
     gpu_ok = None
-    if agreement_ok(rec, p.gpu_class)[0] and a.want in ("auto", "gpu"):
+    if full_ok and agreement_ok(rec, p.gpu_class)[0] and a.want in ("auto", "gpu"):
         _small, budget = gpu_budget(p)
         gpu_ok, why = st.get("gpu", lambda cap: gpu_selfcheck_subprocess(cap, a.python))(
             min(GPU_SELFCHECK_CAP_GIB, budget))
@@ -1268,11 +1307,12 @@ def cmd_run(a, *, spawn=None, profile=None, selftests=None, tree=None, vram_read
                              ", owner share kept %.1f GiB" % OWNER_VRAM_GIB, val_fp))
     cpu_mode = "strict-scalar" if p.cpu_vendor == "intel" else "off"
     cpu_ok = None
-    if cpu_mode != "off" and a.want in ("auto", "cpu", "gpu"):
+    if full_ok and cpu_mode != "off" and a.want in ("auto", "cpu", "gpu"):
         cpu_ok, why = st.get("cpu", lambda m, t: cpu_repro_selftest(m, t, a.python))(cpu_mode, max(1, min(4,
                                                                                          p.cores // 2)))
         _say("[node] cpu-repro %s self-check: %s" % (cpu_mode, why))
-    pl = plan(p, agreement=rec, gpu_selfcheck_ok=gpu_ok, cpu_repro_ok=cpu_ok, want=a.want, validator_gpu_gib=val_fp)
+    pl = plan(p, agreement=rec, gpu_selfcheck_ok=gpu_ok, cpu_repro_ok=cpu_ok, want=a.want, validator_gpu_gib=val_fp,
+              full_validator=full_ok, gpu_seat=seat_ok)
     if not a.fixture:
         try:
             with open(a.manifest, encoding="ascii") as f:
@@ -1347,6 +1387,7 @@ def parse_args(argv):
     pp.add_argument("--agreement-dir", default="")
     pp.add_argument("--want", choices=("auto", "gpu", "cpu", "light"), default="auto")
     pp.add_argument("--attester-args", default="", help="JSON list: the S1 child's args (decides its VRAM footprint)")
+    pp.add_argument("--box", choices=("5090", "4060"), default="5090", help="which GPU seat entry to look for")
     pp.add_argument("--assume-selfchecks", action="store_true", help="dry run: plan as if the GPU / cpu-repro "
                     "self-checks passed (they are never run by `plan`)")
     r = sub.add_parser("run")

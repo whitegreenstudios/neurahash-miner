@@ -43,7 +43,9 @@ import json
 
 import numpy as np
 
-from neura_l1.pool_sequencer import cpu_trunk_average  # the flat reference this tree must reproduce
+# PUBLIC MINER (3.10.0): the private copy imports pool_sequencer.cpu_trunk_average here (the flat reference this tree
+# must reproduce) but never calls it; the public pool_sequencer imports the private neura_l1.pouw_gate at load, so the
+# unused import is left out. Nothing in this module changes.
 
 # Default fixed-point scale: deltas are O(1) or smaller, so 2**20 (~1.05e6) gives ~1e-6 resolution while a
 # sum of thousands of terms stays far under int64's ~9.2e18 ceiling. A power of two so x*scale is exact.

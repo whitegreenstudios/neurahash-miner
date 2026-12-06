@@ -55,6 +55,9 @@ def test_vector_file_is_the_pinned_one_and_covers_every_section():
         assert any("error" in c for c in KAT[sec]), sec
 
 
+@pytest.mark.skipif(not os.path.isfile(os.path.join(ROOT, "tools", "gen_shared_round_kat.py")),
+                    reason="PUBLIC 3.10.0: the KAT generator is not shipped; the frozen vectors are still checked "
+                    "against both engines below and by the start-up self-test")
 def test_vector_file_regenerates_byte_identically_from_the_current_code():
     r = subprocess.run([PY, os.path.join(ROOT, "tools", "gen_shared_round_kat.py"), "--check"], capture_output=True,
                        encoding="utf-8", errors="replace", env=_env(), cwd=ROOT, timeout=120)
@@ -334,6 +337,8 @@ def test_selftest_says_no_go_on_a_changed_vector_file(tmp_path):
 
 
 # ------------------------------------------------------------------------------------------------ the page's checker
+@pytest.mark.skipif(not os.path.isfile(os.path.join(ROOT, "tools", "check_page_sources.py")),
+                    reason="PUBLIC 3.10.0: the page-citation checker (private docs tooling) is not shipped")
 def test_page_source_checker_can_fail_and_can_pass(tmp_path):
     """tools/check_page_sources.py backs the security page's citations: a line that carries the text passes, a line
     that does not is a MISS, and an empty list is never a pass."""

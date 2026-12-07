@@ -1027,3 +1027,30 @@ def test_sr_seat_default_runner_ships():
     for rel in ("tools/sr_seat.py", "glm-node/lib/runner/glm47_h1x_chain.py", "glm-node/lib/lmbwd_core.py",
                 "glm-node/lib/wan_gradient_chain_ckpt.py"):
         assert rel in tracked, rel
+
+
+def test_the_runner_the_seat_loads_is_one_the_glm_node_gate_walks():
+    """3.10.1: ABSENT_BY_DESIGN lets tools/sr_seat.py load glm47_h1x_chain.py by path because glm-node's own gate
+    (glm-node/tests/test_glm_node_imports_resolve.py) walks that runner's import closure. Pin the link: the seat's
+    DEFAULT_RUNNER must be, path for path, an entry point of that gate. If someone points the seat at another file,
+    that file's imports would be checked by NEITHER gate -- the 3.7.1 shape -- so this fails instead."""
+    import importlib.util
+    seat_src = open(os.path.join(_REPO, "tools", "sr_seat.py"), encoding="utf-8").read()
+    m = re.search(r'^DEFAULT_RUNNER = os\.path\.join\(ROOT, ((?:"[^"]+", )*"[^"]+")\)$', seat_src, re.M)
+    assert m, "tools/sr_seat.py: DEFAULT_RUNNER is no longer a plain os.path.join(ROOT, ...) of literals"
+    runner_rel = "/".join(ast.literal_eval("(" + m.group(1) + ",)"))
+    assert runner_rel.startswith("glm-node/"), runner_rel
+    gate = os.path.join(_REPO, "glm-node", "tests", "test_glm_node_imports_resolve.py")
+    tree = ast.parse(open(gate, encoding="utf-8").read())
+    entries = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "SHIPPED_ENTRY_POINTS" for t in node.targets):
+            entries = set(ast.literal_eval(node.value))
+    assert entries, "glm-node gate: SHIPPED_ENTRY_POINTS not found"
+    assert runner_rel[len("glm-node/"):] in entries, (
+        "tools/sr_seat.py loads %s, but glm-node's import gate does not walk it (SHIPPED_ENTRY_POINTS: %s)"
+        % (runner_rel, sorted(entries)))
+    # and the ABSENT_BY_DESIGN exemption names exactly that runner's file name
+    assert os.path.basename(runner_rel) in ABSENT_BY_DESIGN
+    # positive control: a runner outside the gate's entry points is reported
+    assert "lib/runner/some_other_runner.py" not in entries

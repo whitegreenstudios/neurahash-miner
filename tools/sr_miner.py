@@ -106,7 +106,10 @@ def cmd_genesis(a):
         with open(a.setup_json, encoding="utf-8") as f:
             setup = json.load(f)
         raw = {b: setup["fingerprints"][b]["raw"] for b in set(boxes.values())}
-        recipe = dict(SB.E0_RECIPE, g1_max_mean=400.0, max_hours=5.0)        # R18's registered recipe
+        # 3.10.1: the default is the PUBLIC recipe (the public corpus a fresh glm-node install has), the same one
+        # `sr_seat.py recipe` writes. 3.10.0 defaulted to the private E0 replay corpus, which no public miner has.
+        import sr_seat
+        recipe = dict(sr_seat.PUBLIC_RECIPE)
         if a.recipe_json:
             with open(a.recipe_json, encoding="utf-8") as f:
                 recipe = json.load(f)
@@ -490,7 +493,8 @@ def main(argv=None):
     g.add_argument("--min-final", type=int, default=3)
     g.add_argument("--theta0", help="theta_0 as an npz of p0000.. fp32 arrays (R18: setup/theta_0001.npz)")
     g.add_argument("--setup-json", help="a file with fingerprints.<box>.raw (R18: setup/SETUP.json)")
-    g.add_argument("--recipe-json")
+    g.add_argument("--recipe-json", help="the training recipe (default: the PUBLIC recipe, sr_seat.PUBLIC_RECIPE, the "
+                   "one `sr_seat.py recipe` writes)")
     g.add_argument("--fixture", action="store_true", help="numpy fixture campaign (CPU dry run / tests)")
     g.add_argument("--k", type=int, default=1)
     g.add_argument("--h-steps", type=int, default=25)

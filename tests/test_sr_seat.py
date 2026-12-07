@@ -424,3 +424,29 @@ def test_run_child_registers_binds_and_unregisters(tmp_path):
     assert (code, snaps, meta) == (0, {}, {})
     assert seen["registered"] and seen["bound"] == 4242
     assert not S._LIVE_CHILDREN
+
+
+def test_genesis_without_recipe_json_uses_the_public_recipe(tmp_path):
+    """3.10.1: `sr_miner genesis` with no --recipe-json writes the PUBLIC recipe (the public corpus a fresh glm-node
+    install has), byte-for-byte what `sr_seat.py recipe` writes. 3.10.0 defaulted to the private E0 replay corpus,
+    so a public campaign made without --recipe-json named a corpus no public miner has."""
+    recipe, cfg_env = _setup(tmp_path)
+    env = _env(cfg_env)
+    _theta, _rj, th0 = _theta0(tmp_path, recipe, env)
+    setup = str(tmp_path / "setup.json")
+    for box, smi in (("5090", SMI_5090), ("4060", SMI_4060)):
+        r = _seat(["setup", "--box", box, "--out", setup], dict(env, **{S.TEST_SMI_ENV: smi}))
+        assert r.returncode == 0, r.stdout + r.stderr
+    pub = str(tmp_path / "public_recipe.json")
+    r = _seat(["recipe", "--out", pub], env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    man = str(tmp_path / "manifest.json")
+    g = subprocess.run([PY, os.path.join(ROOT, "tools", "sr_miner.py"), "genesis", "--out", man, "--campaign", "dflt",
+                        "--run-tag", "dflt-1", "--miners", "a=5090,b=5090,c=5090,d=4060,e=4060,f=4060",
+                        "--theta0", th0, "--setup-json", setup, "--h-steps", "2"],
+                       env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=300)
+    assert g.returncode == 0, g.stdout + g.stderr
+    got = json.load(open(man, encoding="ascii"))["recipe"]
+    assert got == S.PUBLIC_RECIPE == json.load(open(pub, encoding="utf-8"))
+    assert got["base_corpus"] == S.PUBLIC_CORPUS["name"] and got["base_corpus_sha"] == S.PUBLIC_CORPUS["sha256"]
+    assert got["base_corpus"] != SB.E0_RECIPE["base_corpus"]

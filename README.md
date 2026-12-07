@@ -34,6 +34,17 @@ else runs (or that you run from the full node package).
 
 ---
 
+## Alpha 3.10.2 (2026-12-07) — GPU seat fixes (the all-in-one node stays test-only, default off)
+
+- **A stopped miner now takes its GPU seat with it.** Before, stopping `sr_miner` left its `tools/sr_seat.py` child
+  and that seat's GLM runner running (about 17 GB of VRAM on an RTX 5090). Both levels now use one helper,
+  `tools/sr_net/procbind.py`, so the runner dies with its seat and the seat dies with its miner.
+- **Big cards can keep expert layers in VRAM** (optional, per PC). `NEURAHASH_SEAT_PIN_LAYERS` and
+  `NEURAHASH_SEAT_VRAM_CAP_GB` hold N MoE layers resident instead of streaming them from disk every step (the
+  recipe's default streams all 46, about 103 GiB per step). Placement only: the campaign's recipe, bundle and
+  hashes are unchanged, so a pinned seat and an unpinned seat of the same class must agree bit for bit. Unset =
+  3.10.1 behaviour. The seat refuses a cap that cannot hold the layers or that breaks the owner's VRAM share.
+
 ## Alpha 3.10.1 (2026-12-07) — two fixes to the all-in-one node (still test-only, default off)
 
 - `sr_miner.py genesis` (and `neura_node.py genesis`) now default to the **public** recipe, the same one

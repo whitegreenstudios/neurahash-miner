@@ -42,6 +42,10 @@ Configuration (no machine paths in the code; every path comes from the environme
   NEURAHASH_SEAT_BASE_DATA    the base corpus file named by the recipe (public: glm-node/fetch_corpus.py builds
                               e5_scimc_train.jsonl); its sha256 must equal the recipe's base_corpus_sha
   NEURAHASH_SEAT_MIN_START_RAM_GIB / NEURAHASH_SEAT_KILL_RAM_GIB   RAM floors (defaults 16/10 GiB, 8 GB class 10/6)
+  NEURAHASH_SEAT_PIN_LAYERS / NEURAHASH_SEAT_VRAM_CAP_GB   3.10.2, optional: THIS PC's expert residency -- keep N MoE
+                              layers in VRAM (cap >= 6.0 + 1.125 x N GiB, and the owner's VRAM share rule) instead of
+                              streaming them from disk every step. Placement only: the campaign recipe, the bundle and
+                              every hash are unchanged; unset = the recipe's values (e.g. a 5090: 8 and 16).
   NEURAHASH_SEAT_PROFILE      optional JSON file with the same keys in lower case (runner, config_dir, shard_dir,
                               pack_dir, base_data, min_start_ram_gib, kill_ram_gib); the environment wins over the file
   NEURAHASH_ST_*              passed to the runner unchanged (its read-ahead knobs; defaults READ_THREADS 4, PREFETCH 1)
@@ -81,6 +85,7 @@ from shared_round_shadow import seat_adapter as SA  # noqa: E402
 from shared_round_shadow import start_bundle as SB  # noqa: E402
 import vram_policy as VP  # noqa: E402
 import sr_seat_child as CH  # noqa: E402  (stdlib only at import)
+from sr_net import procbind as PB  # noqa: E402  (stdlib only)
 
 EXIT_REFUSED, EXIT_FLOOR, EXIT_START_MISMATCH, EXIT_NO_OUTPUT = 3, 86, 4, 5
 DEFAULT_RUNNER = os.path.join(ROOT, "glm-node", "lib", "runner", "glm47_h1x_chain.py")
@@ -96,7 +101,14 @@ PUBLIC_RECIPE = dict(SB.E0_RECIPE, base_corpus=PUBLIC_CORPUS["name"], base_corpu
 ENV_KEYS = {"runner": "NEURAHASH_SEAT_RUNNER", "config_dir": "NEURAHASH_SEAT_CONFIG_DIR",
             "shard_dir": "NEURAHASH_SEAT_SHARD_DIR",
             "pack_dir": "NEURAHASH_SEAT_PACK_DIR", "base_data": "NEURAHASH_SEAT_BASE_DATA",
-            "min_start_ram_gib": "NEURAHASH_SEAT_MIN_START_RAM_GIB", "kill_ram_gib": "NEURAHASH_SEAT_KILL_RAM_GIB"}
+            "min_start_ram_gib": "NEURAHASH_SEAT_MIN_START_RAM_GIB", "kill_ram_gib": "NEURAHASH_SEAT_KILL_RAM_GIB",
+            # 3.10.2: this PC's expert residency (placement only; unset = the recipe's values, behaviour unchanged)
+            "pin_layers": "NEURAHASH_SEAT_PIN_LAYERS", "vram_cap_gb": "NEURAHASH_SEAT_VRAM_CAP_GB"}
+# GLM-4.7-Flash: MoE layers 1..46 can be held resident (the runner pins range(1, 1 + pin_layers)); each resident layer
+# costs ~1.125 GiB of VRAM; with no layer resident a seat peaks at 5.54-5.76 GiB (measured 2026-12-07, 5090).
+GLM_MOE_LAYERS = 46
+PIN_LAYER_GIB = 1.125
+SEAT_BASE_PEAK_GIB = 6.0
 
 
 def _say(msg):
@@ -122,11 +134,17 @@ def seat_config(environ=None, small_card=False):
         with open(pf, encoding="utf-8") as f:
             prof = json.load(f)
     cfg = {"runner": DEFAULT_RUNNER, "config_dir": "", "shard_dir": "", "pack_dir": "", "base_data": "",
-           "min_start_ram_gib": 10.0 if small_card else 16.0, "kill_ram_gib": 6.0 if small_card else 10.0}
+           "min_start_ram_gib": 10.0 if small_card else 16.0, "kill_ram_gib": 6.0 if small_card else 10.0,
+           "pin_layers": None, "vram_cap_gb": None}
     for k, ek in ENV_KEYS.items():
         v = env.get(ek, "").strip() or prof.get(k)
         if v not in (None, ""):
-            cfg[k] = float(v) if k.endswith("_gib") else str(v)
+            if k == "pin_layers":
+                cfg[k] = int(v)
+            elif k.endswith("_gib") or k == "vram_cap_gb":
+                cfg[k] = float(v)
+            else:
+                cfg[k] = str(v)
     cfg["shard_dir"] = cfg["shard_dir"] or cfg["config_dir"]
     return cfg
 
@@ -312,7 +330,8 @@ def run_id_of(bundle):
     return "sr_r%04d_s%02d_%s_%s" % (m["r"], m["seat"], m["role"][:4], m["miner"][:12])
 
 
-def runner_argv(cfg, bundle, *, data, data_sha, n_rows, out_dir, resume_from=None, steps_limit=None):
+def runner_argv(cfg, bundle, *, data, data_sha, n_rows, out_dir, resume_from=None, steps_limit=None, pin_layers=None,
+                vram_cap_gb=None):
     """The runner's argv for one seat: the recipe's flags plus the seat's corpus, row count, step limit, resume
     header and output directory. --ckpt-every 0: a seat never writes runner checkpoints (the seat output is the
     artefact). resume_from None = a fresh start (theta0)."""
@@ -326,8 +345,9 @@ def runner_argv(cfg, bundle, *, data, data_sha, n_rows, out_dir, resume_from=Non
             "--row-order", rc["row_order"], "--lr", repr(float(rc["lr"])), "--warmup", str(rc["warmup"]),
             "--lr-schedule", rc["lr_schedule"], "--config-dir", cfg["config_dir"], "--pack-dir", cfg["pack_dir"],
             "--data", data, "--expect-corpus-sha", data_sha, "--out-dir", out_dir,
-            "--vram-cap", repr(float(rc["vram_cap_gb"])), "--g1-max-mean", repr(float(rc["g1_max_mean"])),
-            "--max-hours", repr(float(rc["max_hours"])), "--pin-layers", str(rc["pin_layers"]), "--ckpt-every", "0"]
+            "--vram-cap", repr(float(rc["vram_cap_gb"] if vram_cap_gb is None else vram_cap_gb)),
+            "--g1-max-mean", repr(float(rc["g1_max_mean"])), "--max-hours", repr(float(rc["max_hours"])),
+            "--pin-layers", str(rc["pin_layers"] if pin_layers is None else int(pin_layers)), "--ckpt-every", "0"]
     if resume_from:
         argv += ["--resume-from", resume_from]
     return argv
@@ -406,58 +426,14 @@ def available_ram_gib():
 
 
 _LIVE_CHILDREN = []                                      # runner processes of THIS seat (killed on a floor breach)
-_JOB_HANDLES = []                                        # Windows job objects, held open for this process's lifetime
 
 
 def _bind_child_to_this_process(proc):
     """Windows: put the runner in a job object with KILL_ON_JOB_CLOSE, so it dies whenever THIS process dies (floor
     breach, timeout kill by the miner, a stopped miner). Before 3.10.0-rc fix: os._exit / a parent kill left the
-    runner orphaned with ~10 GiB of RAM and its VRAM. Elsewhere: no-op (the floor path kills it explicitly)."""
-    if os.name != "nt":
-        return False
-    try:
-        import ctypes
-        from ctypes import wintypes
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateJobObjectW.restype = wintypes.HANDLE
-        k32.OpenProcess.restype = wintypes.HANDLE
-
-        class LIMIT(ctypes.Structure):
-            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
-                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
-                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
-                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
-                        ("SchedulingClass", wintypes.DWORD)]
-
-        class IOC(ctypes.Structure):
-            _fields_ = [(n, ctypes.c_uint64) for n in ("ReadOperationCount", "WriteOperationCount",
-                                                         "OtherOperationCount", "ReadTransferCount",
-                                                         "WriteTransferCount", "OtherTransferCount")]
-
-        class EXT(ctypes.Structure):
-            _fields_ = [("BasicLimitInformation", LIMIT), ("IoInfo", IOC), ("ProcessMemoryLimit", ctypes.c_size_t),
-                        ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
-
-        job = k32.CreateJobObjectW(None, None)
-        if not job:
-            return False
-        info = EXT()
-        info.BasicLimitInformation.LimitFlags = 0x2000                    # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if not k32.SetInformationJobObject(wintypes.HANDLE(job), 9, ctypes.byref(info), ctypes.sizeof(info)):
-            k32.CloseHandle(wintypes.HANDLE(job))
-            return False
-        h = k32.OpenProcess(0x0001 | 0x0100, False, int(proc.pid))       # PROCESS_TERMINATE | PROCESS_SET_QUOTA
-        ok = bool(h) and bool(k32.AssignProcessToJobObject(wintypes.HANDLE(job), wintypes.HANDLE(h)))
-        if h:
-            k32.CloseHandle(wintypes.HANDLE(h))
-        if not ok:
-            k32.CloseHandle(wintypes.HANDLE(job))
-            return False
-        _JOB_HANDLES.append(job)                                          # never closed: closing kills the runner
-        return True
-    except Exception:                                                     # noqa: BLE001
-        return False
+    runner orphaned with ~10 GiB of RAM and its VRAM. Elsewhere: no-op (the floor path kills it explicitly).
+    3.10.2: the job-object code lives in sr_net/procbind.py, shared with the miner (which binds this seat)."""
+    return PB.bind_to_this_process(proc)
 
 
 def _floor_kill():
@@ -497,6 +473,27 @@ def start_ram_watchdog(kill_gib, log_path, ram_fn=available_ram_gib, period=2.0,
     return stop
 
 
+def residency(cfg, recipe, total_gib):
+    """This PC's (pin_layers, vram_cap_gb) and why not. 3.10.2: NEURAHASH_SEAT_PIN_LAYERS / NEURAHASH_SEAT_VRAM_CAP_GB
+    let a big card keep expert layers resident instead of streaming them every step. They change WHERE weights live,
+    never the math: the bundle, the recipe and every hash stay the campaign's (the in-class replica pair proves
+    bit-identity at commit). Unset = the recipe's values. Returns {"pin_layers", "vram_cap_gb", "override", "why"}."""
+    pin = int(recipe["pin_layers"]) if cfg.get("pin_layers") is None else int(cfg["pin_layers"])
+    cap = float(recipe["vram_cap_gb"]) if cfg.get("vram_cap_gb") is None else float(cfg["vram_cap_gb"])
+    out = {"pin_layers": pin, "vram_cap_gb": cap, "why": None,
+           "override": (pin, cap) != (int(recipe["pin_layers"]), float(recipe["vram_cap_gb"]))}
+    if not 0 <= pin <= GLM_MOE_LAYERS:
+        out["why"] = "pin_layers %d outside 0..%d" % (pin, GLM_MOE_LAYERS)
+        return out
+    need = SEAT_BASE_PEAK_GIB + PIN_LAYER_GIB * pin
+    if pin and cap < need:
+        out["why"] = ("pin_layers %d needs a VRAM cap of at least %.2f GiB (%.1f + %.3f x %d); cap is %.2f"
+                      % (pin, need, SEAT_BASE_PEAK_GIB, PIN_LAYER_GIB, pin, cap))
+        return out
+    out["why"] = vram_refusal(total_gib, cap)
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ driver
 def prepare(box, bundle_dir, out_dir, cfg, environ=None):
     """CPU side, torch-free: configuration, bundle, VRAM rule, base corpus, derived corpus, row binding proof, runner
@@ -509,9 +506,9 @@ def prepare(box, bundle_dir, out_dir, cfg, environ=None):
     if probs:
         raise SystemExit("REFUSED: seat not configured: %s" % "; ".join(probs))
     total = card_total_gib(environ)
-    why = vram_refusal(total, rc["vram_cap_gb"])
-    if why:
-        raise SystemExit("REFUSED: VRAM: %s" % why)
+    res = residency(cfg, rc, total)
+    if res["why"]:
+        raise SystemExit("REFUSED: VRAM: %s" % res["why"])
     if _sha_file(cfg["base_data"]) != rc["base_corpus_sha"]:
         raise SystemExit("REFUSED: base corpus %s sha256 differs from the recipe's base_corpus_sha"
                          % cfg["base_data"])
@@ -522,11 +519,14 @@ def prepare(box, bundle_dir, out_dir, cfg, environ=None):
         raise SystemExit("REFUSED: the derived corpus does not bind the bundle's rows: %s" % vb)
     plan = {"box": box, "bundle_id": b.bundle_id, "out_dir": out_dir, "t": b.t, "h_steps": b.manifest["h_steps"],
             "fresh": b.fresh, "runner": cfg["runner"], "runner_sha": _sha_file(cfg["runner"]),
-            "card_total_gib": round(total, 2), "vram_cap_gb": rc["vram_cap_gb"], "corpus": dc, "binding": vb,
+            "card_total_gib": round(total, 2), "vram_cap_gb": res["vram_cap_gb"], "pin_layers": res["pin_layers"],
+            "recipe_vram_cap_gb": rc["vram_cap_gb"], "recipe_pin_layers": rc["pin_layers"],
+            "residency_override": res["override"], "corpus": dc, "binding": vb,
             "lr_expected_step1": expected_lr(cfg["runner"], b, b.t + 1), "output": output_path(out_dir, b),
             "resume_header": os.path.join(out_dir, "seat_resume_header.pt")}
     plan["runner_argv"] = runner_argv(cfg, b, data=data, data_sha=dc["sha"], n_rows=dc["n_rows"],
-                                      out_dir=os.path.join(out_dir, "runner"), resume_from=plan["resume_header"])
+                                      out_dir=os.path.join(out_dir, "runner"), resume_from=plan["resume_header"],
+                                      pin_layers=res["pin_layers"], vram_cap_gb=res["vram_cap_gb"])
     return b, plan
 
 
@@ -623,7 +623,9 @@ def run(box, bundle_dir, out_dir, *, dry_run=False, environ=None, log=_say):
     stop = start_ram_watchdog(cfg["kill_ram_gib"], os.path.join(out_dir, "floors.log"))
     try:
         code, snaps, cmeta = run_child(job, os.path.join(out_dir, "seat_job.json"),
-                                       os.path.join(out_dir, "runner.out"), child_env(cfg, b.manifest["recipe"], env))
+                                       os.path.join(out_dir, "runner.out"),
+                                       child_env(cfg, dict(b.manifest["recipe"], vram_cap_gb=plan["vram_cap_gb"],
+                                                           pin_layers=plan["pin_layers"]), env))
     finally:
         stop.set()
     rec["runner_exit"], rec["optimizer_calls"] = code, cmeta.get("optimizer_calls")

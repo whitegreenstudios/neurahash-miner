@@ -89,6 +89,9 @@ SHIPPED_ENTRY_POINTS = {
     "tools/glm_pipe_stage.py": "miner, G1 pipeline stage: README",
     "tools/sign_release.py": "operator: README + SIGNING.md",
     "tools/glm_s1_attester.py": "validator: docs/RUN_A_VALIDATOR.md, light mode",
+    "tools/neura_node.py": "all-in-one node (3.10.0, test-only, NEURAHASH_SHARED_ROUND=shadow): README Alpha 3.10.0",
+    "tools/sr_miner.py": "all-in-one node: the shared-round miner / validator / closer children, genesis, selftest",
+    "tools/sr_seat.py": "all-in-one node: the public GPU miner seat (sr_net.gpu_seat launches it; theta0 / setup / recipe)",
 }
 
 # Modules this tree does not ship ON PURPOSE, and the ONLY sites allowed to import them:
@@ -120,6 +123,30 @@ ABSENT_BY_DESIGN = {
             "UNGUARDED: the private coordinator stack for the S1 validator's FULL mode (CE re-score); glm_s1_attester.main refuses --mode full when it is not importable, so the public light mode never reaches it",
         ("tools/glm_verifier_checks.py", "make_ce_fn"):
             "UNGUARDED: the private coordinator stack for the S1 validator's FULL mode (CE re-score); glm_s1_attester.main refuses --mode full when it is not importable, so the public light mode never reaches it",
+    },
+    "glm_s1_gpu_agreement": {
+        ("tools/neura_node.py", "GpuShadow.update"): "UNGUARDED: the private GPU agreement tool, used only by the FULL S1 validator on the GPU (numerics, GPU-vs-CPU row shadow); neura_node plans the GPU validator only when full_validator_available() (the private coordinator) is true, so the public build never reaches it",
+        ("tools/neura_node.py", "apply_gpu_numerics"): "UNGUARDED: the private GPU agreement tool, used only by the FULL S1 validator on the GPU (numerics, GPU-vs-CPU row shadow); neura_node plans the GPU validator only when full_validator_available() (the private coordinator) is true, so the public build never reaches it",
+    },
+    "glm_cpu_repro.py": {
+        ("tools/neura_node.py", "cpu_repro_selftest"):
+            "UNGUARDED: the Intel cpu-repro self-check of the FULL CPU S1 validator; cmd_run runs it only when "
+            "full_validator_available() is true, so the public build never reaches it",
+    },
+    "glm47_h1x_chain.py": {
+        ("tools/sr_seat.py", "<module>"):
+            "NOT absent: glm-node/lib/runner/glm47_h1x_chain.py, the public GLM runner (sr_seat.DEFAULT_RUNNER), loaded "
+            "by path with importlib from a directory this walk does not search; glm-node/tests covers its imports and "
+            "test_sr_seat_default_runner_ships proves it is tracked",
+    },
+    "_shared_round_fixture": {
+        ("tools/sr_miner.py", "cmd_genesis"):
+            "NOT absent: shipped as tests/_shared_round_fixture.py; sr_miner puts tests/ on sys.path just before this "
+            "import, on the --fixture (CPU test) path only (test_shared_round_fixture_ships_in_tests)",
+        ("tools/sr_miner.py", "_common_node"):
+            "NOT absent: tests/_shared_round_fixture.py, --fixture-theta only (same as cmd_genesis)",
+        ("tools/sr_miner.py", "cmd_miner"):
+            "NOT absent: tests/_shared_round_fixture.py, --trainer fixture only (same as cmd_genesis)",
     },
     "neura_l1.pouw_gate": {
         ("neura_l1/pool_sequencer.py", "<module>"):
@@ -949,3 +976,54 @@ def test_planting_both_shapes_into_a_copy_of_the_real_tree_fails_it(tmp_path):
     assert sorted((p.file, p.missing) for p in problems) == sorted(
         [(p.file, p.missing) for p in real_problems]
         + [(deep_a, missing_submodule), (deep_b, missing_module)])
+
+
+def test_shared_round_fixture_ships_in_tests():
+    """3.10.0: ABSENT_BY_DESIGN lists _shared_round_fixture only because the walk searches tools/ and the root; the
+    module ships in tests/, which sr_miner puts on sys.path for its --fixture paths. Prove it is tracked there."""
+    tracked = _git_tracked(_REPO)
+    if tracked is None:
+        pytest.skip("not a git checkout")
+    assert "tests/_shared_round_fixture.py" in tracked
+    assert "tests/fixtures/shared_round_english.txt" in tracked
+
+
+def test_the_all_in_one_node_s_nested_imports_are_walked(tmp_path):
+    """POSITIVE CONTROL for the 3.10.0 entry points (the 3.7.1 shape on the new code): tools/sr_net/gpu_lease.py and
+    neura_l1/shared_round_selftest.py are imported ONLY inside functions (neura_node.cmd_run, sr_miner._lease,
+    neura_node.kat_selftest, sr_miner.cmd_selftest, sr_net.core.NodeBase.__init__), and the seat imports AND launches
+    tools/sr_seat_child.py by file name. Remove them from a copy of the real closure (tools/sr_seat.py stays) and the gate must report every one of those sites."""
+    real = _published()
+    entries = [e for e in ("tools/neura_node.py", "tools/sr_miner.py", "tools/sr_seat.py") if real.kind(e) == "file"]
+    if len(entries) != 3:
+        pytest.skip("the all-in-one node is not in this tree")
+    reached, real_problems = _walk(real, entries)
+    gone = ("tools/sr_net/gpu_lease.py", "neura_l1/shared_round_selftest.py", "tools/sr_seat_child.py")
+    assert all(g in reached for g in gone), "the walk never reached the node's nested imports"
+    for rel in reached:
+        if rel in gone:
+            continue
+        dst = os.path.join(str(tmp_path), *rel.split("/"))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(os.path.join(real.root, *rel.split("/")), dst)
+    _, problems = _walk(_Tree(str(tmp_path)), entries)
+    def last(name):                                     # a module's last dotted part; a launched file whole
+        return name if name.endswith(".py") else name.split(".")[-1]
+    new = {(p.file, p.where, last(p.missing)) for p in problems} - {(p.file, p.where, last(p.missing))
+                                                                     for p in real_problems}
+    for site in (("tools/neura_node.py", "cmd_run", "gpu_lease"), ("tools/sr_miner.py", "_lease", "gpu_lease"),
+                 ("tools/neura_node.py", "kat_selftest", "shared_round_selftest"),
+                 ("tools/sr_miner.py", "cmd_selftest", "shared_round_selftest"),
+                 ("tools/sr_seat.py", "<module>", "sr_seat_child"), ("tools/sr_seat.py", "<module>", "sr_seat_child.py")):
+        assert site in new, (site, sorted(new))
+
+
+def test_sr_seat_default_runner_ships():
+    """3.10.0: tools/sr_seat.py trains on glm-node/lib/runner/glm47_h1x_chain.py, loaded by path. Prove that file and
+    the glm-node modules it imports from its own directory tree are tracked (a fresh clone has them)."""
+    tracked = _git_tracked(_REPO)
+    if tracked is None:
+        pytest.skip("not a git checkout")
+    for rel in ("tools/sr_seat.py", "glm-node/lib/runner/glm47_h1x_chain.py", "glm-node/lib/lmbwd_core.py",
+                "glm-node/lib/wan_gradient_chain_ckpt.py"):
+        assert rel in tracked, rel

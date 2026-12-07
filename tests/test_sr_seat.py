@@ -450,3 +450,117 @@ def test_genesis_without_recipe_json_uses_the_public_recipe(tmp_path):
     assert got == S.PUBLIC_RECIPE == json.load(open(pub, encoding="utf-8"))
     assert got["base_corpus"] == S.PUBLIC_CORPUS["name"] and got["base_corpus_sha"] == S.PUBLIC_CORPUS["sha256"]
     assert got["base_corpus"] != SB.E0_RECIPE["base_corpus"]
+
+
+# ------------------------------------------------------------------------------------------------ 3.10.2: miner -> seat
+_MINER_SRC = r'''
+import os, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+from sr_net import gpu_seat as GS, procbind as PB
+mode, pidfile = sys.argv[2], sys.argv[3]
+child = [sys.executable, "-c", "import os, time; open(%r, 'w').write(str(os.getpid())); time.sleep(300)" % pidfile]
+if mode == "bound":                               # what the miner does since 3.10.2 (SeatRunnerTrainer's default spawn)
+    PB.run_bound(child, timeout=600, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+else:                                              # 3.10.1 and earlier: subprocess.run, nothing ties the child to us
+    subprocess.run(child, timeout=600, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+'''
+
+
+def _miner_then_kill(tmp_path, mode):
+    src = tmp_path / ("miner_%s.py" % mode)
+    src.write_text(_MINER_SRC, encoding="utf-8")
+    pidfile = tmp_path / ("seat_%s.pid" % mode)
+    tools = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools")
+    m = subprocess.Popen([sys.executable, str(src), tools, mode, str(pidfile)],
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    t = time.time()
+    while not (pidfile.exists() and pidfile.read_text().strip()) and time.time() - t < 60:
+        time.sleep(0.2)
+    pid = int(pidfile.read_text().strip())
+    subprocess.run(["taskkill", "/PID", str(m.pid), "/F"], capture_output=True)   # the miner is stopped from outside
+    m.wait(timeout=30)
+    return pid
+
+
+@pytest.mark.skipif(os.name != "nt", reason="job objects are Windows")
+def test_a_stopped_miner_takes_its_seat_with_it(tmp_path):
+    """3.10.2 regression (12-07, campaign F): stopping a miner left its tools/sr_seat.py child and that seat's GLM
+    runner running (~17 GB of VRAM on the 5090). The miner now launches the seat through procbind.run_bound."""
+    pid = _miner_then_kill(tmp_path, "bound")
+    try:
+        assert _wait_dead(pid), "the seat outlived its stopped miner"
+    finally:
+        if _pid_alive(pid):
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="job objects are Windows")
+def test_positive_control_the_old_unbound_launch_leaves_the_seat_running(tmp_path):
+    """The control: the 3.10.1 launch (plain subprocess.run) DOES leave the child alive, so the test above can fail."""
+    pid = _miner_then_kill(tmp_path, "unbound")
+    try:
+        assert not _wait_dead(pid, s=3.0), "control broken: an unbound child died with its parent"
+    finally:
+        subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
+        assert _wait_dead(pid)
+
+
+def test_the_miner_launches_its_seat_bound():
+    from sr_net import gpu_seat as GS, procbind as PB
+    t = GS.SeatRunnerTrainer("5090", dict(SB.E0_RECIPE), "fp", "wd")
+    assert t.spawn is PB.run_bound
+    assert S._bind_child_to_this_process.__module__ == "sr_seat"          # the seat still binds its runner, via PB
+
+
+def test_run_bound_timeout_kills_the_child_and_raises(tmp_path):
+    from sr_net import procbind as PB
+    pidfile = tmp_path / "t.pid"
+    child = [sys.executable, "-c", "import os, time; open(%r, 'w').write(str(os.getpid())); time.sleep(300)"
+             % str(pidfile)]
+    with pytest.raises(subprocess.TimeoutExpired):
+        PB.run_bound(child, timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    assert _wait_dead(int(pidfile.read_text().strip()))
+    assert PB.run_bound([sys.executable, "-c", "raise SystemExit(3)"]).returncode == 3
+
+
+# ------------------------------------------------------------------------------------------------ 3.10.2: residency
+def test_residency_unset_is_the_recipe_and_unchanged():
+    rc = dict(S.PUBLIC_RECIPE)
+    r = S.residency(S.seat_config({}), rc, 31.84)
+    assert r == {"pin_layers": rc["pin_layers"], "vram_cap_gb": float(rc["vram_cap_gb"]), "override": False,
+                 "why": None}
+
+
+def test_residency_override_on_a_big_card_and_its_refusals():
+    rc = dict(S.PUBLIC_RECIPE)
+    cfg = S.seat_config({"NEURAHASH_SEAT_PIN_LAYERS": "8", "NEURAHASH_SEAT_VRAM_CAP_GB": "16"})
+    assert (cfg["pin_layers"], cfg["vram_cap_gb"]) == (8, 16.0)
+    ok = S.residency(cfg, rc, 31.84)                                     # 5090: 31.84 - 16 >= the owner's 8 GiB
+    assert ok == {"pin_layers": 8, "vram_cap_gb": 16.0, "override": True, "why": None}
+    tight = S.residency(S.seat_config({"NEURAHASH_SEAT_PIN_LAYERS": "8", "NEURAHASH_SEAT_VRAM_CAP_GB": "12"}), rc,
+                        31.84)
+    assert tight["why"] and "needs a VRAM cap of at least 15.00" in tight["why"]
+    owner = S.residency(S.seat_config({"NEURAHASH_SEAT_PIN_LAYERS": "12", "NEURAHASH_SEAT_VRAM_CAP_GB": "26"}), rc,
+                        31.84)
+    assert owner["why"] and owner["why"] == S.vram_refusal(31.84, 26.0)   # would breach the owner's VRAM share
+    small = S.residency(S.seat_config({"NEURAHASH_SEAT_PIN_LAYERS": "1", "NEURAHASH_SEAT_VRAM_CAP_GB": "7.2"}), rc,
+                        7.996)
+    assert small["why"]                                                  # 8 GB class: above its standing cap
+    assert S.residency(S.seat_config({"NEURAHASH_SEAT_PIN_LAYERS": "47"}), rc, 31.84)["why"]
+
+
+def test_runner_argv_carries_this_pcs_residency_and_nothing_else_changes(tmp_path):
+    rc = dict(S.PUBLIC_RECIPE)
+    man = {"recipe": rc, "t": 0, "h_steps": 2, "r": 1, "seat": 1, "role": "contributor", "miner": "0x" + "a" * 40}
+
+    class B:
+        manifest = man
+    cfg = dict(S.seat_config({}), config_dir="C", pack_dir="P")
+    base = S.runner_argv(cfg, B, data="d", data_sha="s", n_rows=10, out_dir="o")
+    over = S.runner_argv(cfg, B, data="d", data_sha="s", n_rows=10, out_dir="o", pin_layers=8, vram_cap_gb=16.0)
+    assert base[base.index("--pin-layers") + 1] == str(rc["pin_layers"])
+    assert over[over.index("--pin-layers") + 1] == "8" and over[over.index("--vram-cap") + 1] == "16.0"
+    strip = lambda a: [x for i, x in enumerate(a) if a[i - 1] not in ("--pin-layers", "--vram-cap")]
+    assert strip(base) == strip(over)                                    # every other flag is the recipe's
+    env = S.child_env(cfg, dict(rc, vram_cap_gb=16.0, pin_layers=8), {})
+    assert env["NEURAHASH_VRAM_CAP_GB"] == "16.0"

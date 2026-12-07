@@ -23,6 +23,8 @@ from neura_l1 import shared_round as SR
 from shared_round_shadow import seat_adapter as SA
 from shared_round_shadow import start_bundle as SB
 
+from . import procbind as PB
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 PUBLIC_SEAT = os.path.join(os.path.dirname(HERE), "sr_seat.py")
 ENTRY = {"5090": PUBLIC_SEAT, "4060": PUBLIC_SEAT}           # PUBLIC 3.10.0 (see the module docstring)
@@ -87,7 +89,7 @@ class SeatRunnerTrainer:
     """callable(SeatJob) -> SeatOutput through the real seat entry script on this box."""
 
     def __init__(self, box, recipe, fingerprint, workdir, *, python=None, entry=None, timeout_s=None,
-                 busy_patterns=(), busy_wait_s=1800, spawn=subprocess.run, names_fn=gpu_process_names,
+                 busy_patterns=(), busy_wait_s=1800, spawn=PB.run_bound, names_fn=gpu_process_names,
                  sleep=time.sleep, log=print, lease=None, vram_check=None):
         if box not in ENTRY:
             raise ValueError("box must be 5090 or 4060")

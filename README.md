@@ -34,6 +34,15 @@ else runs (or that you run from the full node package).
 
 ---
 
+## Alpha 3.10.1 (2026-12-07) — two fixes to the all-in-one node (still test-only, default off)
+
+- `sr_miner.py genesis` (and `neura_node.py genesis`) now default to the **public** recipe, the same one
+  `sr_seat.py recipe` writes, so `--recipe-json` is optional. 3.10.0 defaulted to a private corpus no public miner
+  has, so a campaign made without `--recipe-json` could not train.
+- A new release check proves the runner the GPU seat loads is one whose imports the glm-node check walks, so a
+  missing module on that path fails the release instead of a miner.
+- Tested on two PCs (RTX 5090 + RTX 4060) over the internet relay: two campaigns, 6 seats each, one led by each GPU.
+
 ## Alpha 3.10.0 (2026-12-06) — the all-in-one node (test-only, default off): miner, validator and round closer in one program
 
 **What it is.** `tools/neura_node.py` is one supervisor that runs, on one PC, the jobs a central coordinator used
@@ -102,7 +111,7 @@ validators with enough left after the round's seats, e.g. 6 bound nodes). Afterw
 python tools/sr_seat.py recipe --out recipe.json
 python tools/sr_seat.py setup --box 5090 --out setup.json      (on each card class)
 python tools/sr_seat.py theta0 --out theta0.npz --recipe-json recipe.json
-python tools/neura_node.py genesis --theta0 theta0.npz --setup-json setup.json --recipe-json recipe.json ...
+python tools/neura_node.py genesis --theta0 theta0.npz --setup-json setup.json ...   (recipe: public by default)
 python tools/neura_node.py run --manifest ... --theta0 theta0.npz --index I --box 5090 ...
 ```
 

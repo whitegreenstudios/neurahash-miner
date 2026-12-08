@@ -821,6 +821,13 @@ class _SweepPredictor:
             return self.order[i]
         return L                                           # turnaround: the next sweep repeats L
 
+    def peek(self, L):
+        """What `observe(L)` WOULD return, with no state changed (opt2: the read-ahead's 2nd guess)."""
+        import copy
+        q = copy.copy(self)
+        q._succ = dict(self._succ)
+        return q.observe(L)
+
 
 class _SlabReadAhead:
     """One background reader and two reusable host buffers: the read-ahead behind ExpertStreamer.
@@ -1123,6 +1130,347 @@ class _SlabReadAhead:
                 if self._stop:
                     return
                 j = self._job
+                j.buf = self._free.pop()
+                j.state = "reading"
+                self._n_reading += 1
+            layout = stamp = err = None
+            try:
+                layout, stamp = _st_read_into(j.path, self.names, j.buf.mv, j.threads)
+            except BaseException as e:                     # noqa: BLE001 -- re-raised by take()
+                err = e
+            with self._cv:
+                self._n_reading -= 1
+                j.layout, j.stamp, j.err, j.state = layout, stamp, err, "done"
+                if layout is not None:
+                    self.bytes_read += sum(item[4] for item in layout)
+                if j.dropped:
+                    self._free_locked(j)
+                self._cv.notify_all()
+
+
+# ================================================= opt2 (STAGING, STREAMING_OPT2_2026-12-08): 2 reads ahead + turnaround reuse
+# docs/research/STREAMING_8GB_SCOPE_2026-12-08.md option 2. With NEURAHASH_ST_PREFETCH=1 the read-ahead below replaces
+# `_SlabReadAhead` unless NEURAHASH_ST_RA2=0, which restores the 3.11.0 read-ahead (class AND `_read_ra`) verbatim.
+#   (b) up to TWO predicted layers are read ahead, in order, by the same single worker thread, so the reader is not
+#       idle while the consumer works through page-cache-hit layers (Stage 0: the depth-1 reader idles ~8.6 s/step);
+#   (a) at a sweep turnaround (the predictor says the next read is THIS layer again) the consumer's buffer is KEPT
+#       and served again, instead of re-reading the same file.
+# Same bytes, same `.to(device, copy=True)` per tensor in file order, same fence: scheduling only. Three buffers are
+# carved out of ONE pinned host block (3 x ~1.125 GiB = ~3.4 GiB; torch's pinned allocator rounds the 3.11.0 pair of
+# blocks to 2 x 2 GiB = 4 GiB, so the carve-out is not expected to lock more host RAM than 3.11.0 -- logged).
+# Buffer safety: a buffer is written only by the worker, and only after it came off the free list; it goes back on the
+# free list only after the consumer's copies out of it are fenced (give_back) or, for a kept buffer, when the kept
+# job is served again or discarded. A kept buffer is never written. The worker never touches CUDA.
+ENV_ST_RA2 = "NEURAHASH_ST_RA2"
+
+
+def _st_ra2_requested(env=None, log=None):
+    """opt2 default ON: unset/"" or "1" -> True; "0" -> False (the 3.11.0 read-ahead); anything else -> False, logged."""
+    raw = str((os.environ if env is None else env).get(ENV_ST_RA2, "") or "").strip()
+    if raw in ("", "1"):
+        return True
+    if raw == "0":
+        return False
+    if log is not None:
+        log("[arc/prefetch2] ignoring %s=%r (want 0 or 1) -- the 3.11.0 read-ahead is used" % (ENV_ST_RA2, _ascii(raw)))
+    return False
+
+
+class _SlabReadAheadQ(_SlabReadAhead):
+    """`_SlabReadAhead` with up to DEPTH reads ahead (an ordered queue) and turnaround reuse. Protocol:
+      plan(wanted, keep)  -- the outstanding reads become exactly `wanted` [(L, path, threads)], in that read order
+                             (reads already in flight or done are reused; others are dropped); `keep` = the job the
+                             consumer holds now, to be retained by give_back for an immediate repeat of its layer;
+      take(L, path)       -- the kept job if it is (L, path), else that queued read, finished; None = miss;
+      give_back(job)      -- the consumer's copies out of the job's buffer are complete (fenced).
+    """
+
+    NBUF = 3
+    DEPTH = 2
+
+    class _Job(object):
+        __slots__ = ("L", "path", "threads", "state", "buf", "layout", "stamp", "err", "dropped", "keep")
+
+    def __init__(self, names, device, layers, log=_log):
+        _SlabReadAhead.__init__(self, names, device, layers, log=log)
+        self._q = []                               # outstanding jobs in read order (queued/reading/done, untaken)
+        self._kept = None                          # a taken job retained for the immediate repeat of its layer
+        self._block = None                         # the one host block the NBUF buffers are carved from
+        self.reused = 0
+        self.max_ahead = 0
+
+    @classmethod
+    def maybe(cls, streamer, log=_log):
+        ra = super(_SlabReadAheadQ, cls).maybe(streamer, log=log)
+        if ra is not None:
+            log("[arc/prefetch2] opt2 ON (%s unset or 1): up to %d reads ahead in order, turnaround slab reused, "
+                "%d buffers carved from ONE host block; %s=0 restores the 3.11.0 read-ahead"
+                % (ENV_ST_RA2, cls.DEPTH, cls.NBUF, ENV_ST_RA2))
+        return ra
+
+    # ------------------------------------------------------------------ consumer side
+    def peek(self, L):
+        with self._cv:
+            return self.predictor.peek(L)
+
+    def schedule(self, L, path, threads):
+        """3.11.0 surface (prefetch_hint): make (L, path) the only outstanding read. True if a read was queued."""
+        return self.plan([(L, path, threads)]) > 0
+
+    def plan(self, wanted, keep=None):
+        """Make the outstanding reads exactly `wanted` (first DEPTH distinct entries), in that order. Returns the
+        number of NEW reads queued."""
+        with self._cv:
+            if keep is not None and self._disabled is None:
+                keep.keep = True
+            if self._disabled is not None:
+                return 0
+            if self._stop and self._thread is not None and self._thread.is_alive():
+                return 0                           # a stop timed out; that worker is winding down
+            want, keys = [], []
+            for L, path, threads in wanted:
+                if (L, path) in keys:
+                    continue
+                if (self._kept is not None and self._kept.L == L and self._kept.path == path) or \
+                        (keep is not None and keep.L == L and keep.path == path):
+                    continue                       # served from the kept buffer, never re-read
+                want.append((L, path, threads))
+                keys.append((L, path))
+                if len(want) >= self.DEPTH:
+                    break
+            for j in list(self._q):
+                if (j.L, j.path) not in keys:
+                    self._drop_locked(j)
+            if not want:
+                return 0
+            if not self._bufs and not self._alloc_locked(want[0][1]):
+                return 0
+            have = dict(((j.L, j.path), j) for j in self._q)
+            newq, n = [], 0
+            for L, path, threads in want:
+                j = have.get((L, path))
+                if j is None:
+                    j = self._Job()
+                    j.L, j.path, j.threads = L, path, max(1, int(threads))
+                    j.state, j.buf, j.layout, j.stamp, j.err, j.dropped, j.keep = \
+                        "queued", None, None, None, None, False, False
+                    n += 1
+                newq.append(j)
+            self._q = newq
+            self.max_ahead = max(self.max_ahead, len(newq))
+            if n:
+                self._ensure_worker_locked()
+                self._cv.notify_all()
+            return n
+
+    def take(self, L, path):
+        """The kept job if it is exactly (L, path) (its file unchanged), else the finished queued read of (L, path),
+        else None (a miss: the caller reads it synchronously). Re-raises the read's error."""
+        with self._cv:
+            k = self._kept
+            if k is not None:
+                self._kept = None
+                k.keep = False
+                if k.L == L and k.path == path:
+                    try:
+                        now = _st_file_stamp(path)
+                    except OSError:
+                        now = None
+                    if now == k.stamp:
+                        self.hits += 1
+                        self.reused += 1
+                        return k
+                    self.stale += 1
+                self._free_locked(k)
+            j = None
+            for x in self._q:
+                if x.L == L and x.path == path:
+                    j = x
+                    break
+            if j is None:
+                for x in list(self._q):
+                    self._drop_locked(x)
+                self.misses += 1
+                return None
+            for x in list(self._q):                # reads predicted BEFORE L were wrong guesses
+                if x is j:
+                    break
+                self._drop_locked(x)
+            t0 = time.perf_counter()
+            while j.state != "done":
+                if j not in self._q:               # dropped by another caller while we waited
+                    self.misses += 1
+                    return None
+                w = self._thread
+                if w is None or not w.is_alive():
+                    self._q = []
+                    raise RuntimeError("[arc/prefetch2] the read-ahead worker is gone with layer %d "
+                                       "still pending -- refusing to wait forever" % L)
+                if j.state == "queued" and not self._free and self._n_reading == 0:
+                    self._drop_locked(j)           # every buffer lent out, none being read into: serve it sync
+                    self.starved += 1
+                    self.misses += 1
+                    return None
+                self._cv.wait(0.5)
+            self.wait_s += time.perf_counter() - t0
+            if j not in self._q:
+                self.misses += 1
+                return None
+            self._q.remove(j)
+            ok = False
+            try:
+                if j.err is not None:
+                    raise j.err
+                if j.layout is None:
+                    self.nofit += 1
+                else:
+                    try:
+                        now = _st_file_stamp(path)
+                    except OSError:
+                        now = None
+                    if now == j.stamp:
+                        ok = True
+                    else:
+                        self.stale += 1
+            finally:
+                if not ok:
+                    self._free_locked(j)
+            if not ok:
+                self.misses += 1
+                return None
+            self.hits += 1
+            return j
+
+    def give_back(self, j):
+        with self._cv:
+            if j.keep and j.buf is not None and not self._stop and self._disabled is None:
+                j.keep = False
+                if self._kept is not None and self._kept is not j:
+                    self._free_locked(self._kept)
+                self._kept = j                     # NOT freed: served again by the repeat's take()
+            else:
+                j.keep = False
+                if self._kept is j:
+                    self._kept = None
+                self._free_locked(j)
+
+    def drop_pending(self):
+        with self._cv:
+            for x in list(self._q):
+                self._drop_locked(x)
+            if self._kept is not None:
+                self._free_locked(self._kept)
+                self._kept = None
+
+    # ------------------------------------------------------------------ lifecycle
+    def quiesce(self, timeout=_ST_RA_JOIN_S):
+        with self._cv:
+            for x in list(self._q):
+                self._drop_locked(x)
+            if self._kept is not None:
+                self._free_locked(self._kept)
+                self._kept = None
+            self._stop = True
+            self._cv.notify_all()
+            w = self._thread
+        if w is not None:
+            w.join(timeout)
+        with self._cv:
+            if w is not None and w.is_alive():
+                self.log("[arc/prefetch2] WARNING: the read-ahead worker did not stop within %.0fs "
+                         "(a read is still in flight); leaving it to finish as a daemon" % timeout)
+                return False
+            self._thread = None
+            self._stop = False
+            return True
+
+    def close(self):
+        _SlabReadAhead.close(self)
+        with self._cv:
+            if not self._bufs:
+                self._block = None
+
+    def summary(self):
+        return (_SlabReadAhead.summary(self) + " | opt2: reused %d (turnaround), max %d queued ahead, %d buffers"
+                % (self.reused, self.max_ahead, self.NBUF))
+
+    # ------------------------------------------------------------------ internals (lock held)
+    def _drop_locked(self, j):
+        if j in self._q:
+            self._q.remove(j)
+        self.dropped += 1
+        if j.state == "reading":
+            j.dropped = True                       # the worker frees the buffer when the read lands
+        elif j.state == "done":
+            self._free_locked(j)
+
+    def _alloc_locked(self, path):
+        """NBUF buffers carved from ONE host block: PINNED when the target is CUDA, else (or if pinning fails)
+        pageable. Logs which, the block size, and torch's host-allocator stats when available."""
+        import torch
+        try:
+            need = raw_need = os.path.getsize(path) + _ST_RA_ALIGN * (len(self.names) + 1)
+        except OSError:
+            return False
+        need = -(-need // (1 << 21)) * (1 << 21)   # 2 MiB multiple: every carved buffer starts page-aligned
+        total = need * self.NBUF
+        pinned = torch.device(self.device).type == "cuda"
+        why = "" if pinned else "the target device is not CUDA"
+        block = None
+        if pinned:
+            try:
+                block = torch.empty(total, dtype=torch.uint8, pin_memory=True)
+            except Exception as e:                                            # noqa: BLE001
+                block, pinned = None, False
+                why = "pinning failed: %s" % _ascii(e)[:200]
+        if block is None:
+            try:
+                block = torch.empty(total, dtype=torch.uint8)
+            except Exception as e:                                            # noqa: BLE001
+                self._disabled = "host buffer allocation failed: %s" % _ascii(e)[:200]
+                self.log("[arc/prefetch2] DISABLED: %s -- reads stay synchronous" % self._disabled)
+                return False
+        self._block = block
+        for i in range(self.NBUF):
+            t = block[i * need:(i + 1) * need]
+            b = self._Buf()
+            b.t, b.mv, b.pinned = t, memoryview(t.numpy()), pinned
+            self._bufs.append(b)
+            self._free.append(b)
+        self._pinned = pinned
+        if pinned:
+            ok = all(b.t.is_pinned() for b in self._bufs)
+            stats = ""
+            try:
+                hs = torch.cuda.host_memory_stats()
+                stats = " | host_memory_stats: %s" % dict((k, hs[k]) for k in sorted(hs)
+                                                         if "reserved_bytes" in k or "allocated_bytes" in k)
+            except Exception as e:                                            # noqa: BLE001
+                stats = " | host_memory_stats unavailable (%s)" % _ascii(e)[:80]
+            self.log("[arc/prefetch2] %d x %.3f GiB carved from ONE %.3f GiB PINNED host block (if torch rounds pinned "
+                     "blocks to a power of two: %.2f GiB; 3.11.0's 2 blocks: 2 x %.2f GiB); every buffer is_pinned=%s%s"
+                     % (self.NBUF, need / (1 << 30), total / (1 << 30), (1 << (total - 1).bit_length()) / (1 << 30),
+                        (1 << (raw_need - 1).bit_length()) / (1 << 30), ok, stats))
+        else:
+            self.log("[arc/prefetch2] %d x %.3f GiB carved from ONE %.3f GiB PAGEABLE host block (%s)"
+                     % (self.NBUF, need / (1 << 30), total / (1 << 30), why))
+        return True
+
+    # ------------------------------------------------------------------ worker
+    def _run(self):
+        while True:
+            with self._cv:
+                while True:
+                    if self._stop:
+                        return
+                    j = None
+                    for x in self._q:
+                        if x.state == "queued":
+                            j = x
+                            break
+                    if j is not None and self._free:
+                        break
+                    self._cv.wait()
                 j.buf = self._free.pop()
                 j.state = "reading"
                 self._n_reading += 1
@@ -2837,6 +3185,12 @@ class ExpertStreamer:
             pass
         elif _st_l1_requested():
             _lever1_attach(self)
+        elif _st_prefetch_requested() and _st_ra2_requested(log=_log):
+            # opt2 (STAGING): NEURAHASH_ST_RA2 unset/"1" -> 2 reads ahead + turnaround reuse; "0" -> the branch
+            # below, i.e. the 3.11.0 read-ahead's two lines exactly as before.
+            self._prefetch = _SlabReadAheadQ.maybe(self)
+            if self._prefetch is not None:
+                self._read = self._read_ra2
         else:
             self._prefetch = _SlabReadAhead.maybe(self)
             if self._prefetch is not None:
@@ -2919,6 +3273,51 @@ class ExpertStreamer:
         gu, dn = slab["gate_up"], slab["down"]
         self.bytes_streamed += gu.numel() * 2 + dn.numel() * 2
         return gu, dn
+
+    def _read_ra2(self, L):
+        """`_read_ra` with opt2 (`_SlabReadAheadQ`) -- same bytes, same copies, same order, same fence.
+
+        HIT (kept turnaround buffer, or a finished read-ahead): plan the next reads, then copy each tensor out of
+        the host buffer with `_st_read`'s `.to(device)` in file order and fence. MISS: `_st_read` verbatim, then
+        plan. The plan is the predicted next layer and the one after it (`peek`); a predicted repeat of THIS
+        layer (the sweep turnaround) keeps this buffer for it instead of reading the file again.
+        """
+        if L in self.pin or self.ram_tier is not None:
+            if self.ram_tier is not None:
+                self._prefetch.drop_pending()
+            return ExpertStreamer._read(self, L)
+        ra = self._prefetch
+        p = _pack_path(self.pack_dir, L)
+        nxt = ra.observe(L)
+        nxt2 = ra.peek(nxt) if nxt is not None else None
+        job = None
+        try:
+            job = ra.take(L, p)
+            if job is None:
+                slab = _st_read(p, ("gate_up", "down"), self.device)
+                self._ra_plan(L, nxt, nxt2, None)
+            else:
+                self._ra_plan(L, nxt, nxt2, job)
+                slab = {}
+                for name, t in ra.views(job):
+                    slab[name] = _slab_to_device(t, self.device)
+                _h2d_fence(self.device)
+        finally:
+            if job is not None:
+                ra.give_back(job)                  # on every exit; a kept job stays lent until its repeat
+        gu, dn = slab["gate_up"], slab["down"]
+        self.bytes_streamed += gu.numel() * 2 + dn.numel() * 2
+        return gu, dn
+
+    def _ra_plan(self, L, nxt, nxt2, job):
+        keep = job if (job is not None and nxt == L) else None
+        th = _st_read_threads()
+        want = []
+        for x in (nxt, nxt2):
+            if x is None or x in self.cache or x not in self._managed:
+                continue
+            want.append((x, _pack_path(self.pack_dir, x), th))
+        return self._prefetch.plan(want, keep=keep)
 
     def _read_l1(self, L):
         """`_read_ra` with lever 1: (b) its reads are unbuffered, (a) a hit may already be on the device.

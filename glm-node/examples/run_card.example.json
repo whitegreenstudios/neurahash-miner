@@ -104,7 +104,7 @@
   "fp32planes-xz6",
   "--no-anchor-gc",
   "--vram-cap-margin",
-  "1.25",
+  "1.0",
   "--eph-owner-map",
   "C=miner"
  ],

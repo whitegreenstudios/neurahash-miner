@@ -31,8 +31,9 @@
    "source": "<private repo>/scratchpad/glmnode_publish_1015/public_wg/wan_gradient_chain_ckpt.py"
   },
   "tools/glm_arc_eval.py": {
-   "sha256": "6ce813f8521a1b2a5c96cb537a99b9e3f477419c6017429a7d71f1e92e243a3e",
-   "source": "<private repo>/scratchpad/packcodec_0924/tools/glm_arc_eval.py"
+   "note": "release 3.11.1: 6ce813f8 (3.11.0) plus the option-2 read-ahead (_SlabReadAheadQ: 2 reads in flight + turnaround reuse; default on wherever NEURAHASH_ST_PREFETCH=1; NEURAHASH_ST_RA2=0 restores the 3.11.0 read-ahead unchanged). Scheduling only: losses, grad norms and adapter bytes identical (STREAMING_OPT2_2026-12-08: RTX 4060 + RTX 5090), so 3.11.0 and 3.11.1 seats share a campaign (the runner is unchanged)",
+   "sha256": "7ab9e241e80f336c45f6b7151e7188dcd8fca40659040b43235868bdd04c339f",
+   "source": "<private repo>/scratchpad/packcodec_0924/tools/glm_arc_eval.py + STREAMING_OPT2_2026-12-08 opt2.diff"
   },
   "tools/glm_capture_layer_major.py": {
    "sha256": "8165656803ea4d93fbf040b6d58c6077e789039409f2d3f62b8d2c7069b09491",

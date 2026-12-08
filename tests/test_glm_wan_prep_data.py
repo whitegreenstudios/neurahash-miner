@@ -20,6 +20,7 @@ for 13-token overlaps and fails the prep on a contiguous run of LEAK_ABORT_RUN (
 tested here, and layer 1 is additionally proved BIT-IDENTICAL to the pre-fix classifier at the
 reference table, so the fix cannot have moved a document that was not already moving.
 """
+import hashlib
 import os
 import sys
 
@@ -70,9 +71,13 @@ _ALPHA = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 
 def _docs(prefix, n, length=48):
+    # Seeded from sha256, NOT the built-in hash(): hash() of a str is salted per process
+    # (PYTHONHASHSEED), so the fixture -- and which split each document lands in -- changed from run
+    # to run, and about 1 run in 25 left a split with too few documents and the prep aborted.
     out = []
     for i in range(n):
-        rng = np.random.default_rng(abs(hash((prefix, i))) % (2 ** 32))
+        seed = int.from_bytes(hashlib.sha256(("%s:%d" % (prefix, i)).encode("utf-8")).digest()[:4], "big")
+        rng = np.random.default_rng(seed)
         body = "".join(_ALPHA[k] for k in rng.integers(0, len(_ALPHA), size=length))
         out.append("%s %s-%04d" % (body, prefix, i))
     return out

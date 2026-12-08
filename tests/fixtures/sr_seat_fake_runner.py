@@ -86,6 +86,7 @@ def build_parser():
         ap.add_argument(k, type=int, default=0)
     for k in ("--lr", "--vram-cap", "--g1-max-mean", "--max-hours"):
         ap.add_argument(k, type=float, default=0.0)
+    ap.add_argument("--max-tokens-per-pass", type=int, default=None)    # 3.11.0 (the fake trains one pass anyway)
     return ap
 
 

@@ -450,6 +450,7 @@ def test_genesis_without_recipe_json_uses_the_public_recipe(tmp_path):
     assert got == S.PUBLIC_RECIPE == json.load(open(pub, encoding="utf-8"))
     assert got["base_corpus"] == S.PUBLIC_CORPUS["name"] and got["base_corpus_sha"] == S.PUBLIC_CORPUS["sha256"]
     assert got["base_corpus"] != SB.E0_RECIPE["base_corpus"]
+    assert (got["micro_batch"], got["max_tokens_per_pass"]) == (18, 1620)      # 3.11.0: the new campaign recipe
 
 
 # ------------------------------------------------------------------------------------------------ 3.10.2: miner -> seat
@@ -539,7 +540,7 @@ def test_residency_override_on_a_big_card_and_its_refusals():
     assert ok == {"pin_layers": 8, "vram_cap_gb": 16.0, "override": True, "why": None}
     tight = S.residency(S.seat_config({"NEURAHASH_SEAT_PIN_LAYERS": "8", "NEURAHASH_SEAT_VRAM_CAP_GB": "12"}), rc,
                         31.84)
-    assert tight["why"] and "needs a VRAM cap of at least 15.00" in tight["why"]
+    assert tight["why"] and "needs a VRAM cap of at least 15.40" in tight["why"]   # 3.11.0: mb18 base 6.4 GiB
     owner = S.residency(S.seat_config({"NEURAHASH_SEAT_PIN_LAYERS": "12", "NEURAHASH_SEAT_VRAM_CAP_GB": "26"}), rc,
                         31.84)
     assert owner["why"] and owner["why"] == S.vram_refusal(31.84, 26.0)   # would breach the owner's VRAM share

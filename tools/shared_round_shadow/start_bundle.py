@@ -47,6 +47,13 @@ E0_RECIPE = {
     "bf16_reduced_precision_reduction": "0",
 }
 RECIPE_KEYS = tuple(sorted(E0_RECIPE))
+# 3.11.0: OPTIONAL recipe keys. A recipe either omits one (a campaign made by an older genesis: the behaviour it was
+# made with, unchanged) or carries it with a valid value; the bundle copies the campaign's recipe, so every seat of a
+# campaign runs the campaign's value, never a local one.
+#   max_tokens_per_pass  the runner's --max-tokens-per-pass: rows x longest-row per micro-batch pass; a step over it
+#                        is split into the fewest equal consecutive groups (data-only: the same split on every PC).
+#                        Absent = no cap (exactly the pre-3.11 runner command).
+OPTIONAL_RECIPE_KEYS = ("max_tokens_per_pass",)
 
 
 def _sha(b):
@@ -77,10 +84,26 @@ def is_fresh(state, param_spec):
     return True
 
 
+def max_tokens_per_pass_of(recipe):
+    """The recipe's tokens-per-pass cap, or None when the recipe has no such key (an older campaign: no cap)."""
+    v = recipe.get("max_tokens_per_pass")
+    return None if v is None else int(v)
+
+
 def check_recipe(recipe):
-    if sorted(recipe) != list(RECIPE_KEYS):
+    allowed = set(RECIPE_KEYS) | set(OPTIONAL_RECIPE_KEYS)
+    if not set(RECIPE_KEYS) <= set(recipe) <= allowed:
         raise ValueError("recipe keys differ from E0_RECIPE: extra %s missing %s"
-                         % (sorted(set(recipe) - set(RECIPE_KEYS)), sorted(set(RECIPE_KEYS) - set(recipe))))
+                         % (sorted(set(recipe) - allowed), sorted(set(RECIPE_KEYS) - set(recipe))))
+    for k in ("micro_batch", "rows_per_step"):
+        v = recipe[k]
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            raise ValueError("recipe %s must be a positive integer (got %r)" % (k, v))
+    if "max_tokens_per_pass" in recipe:                 # present = a real cap; an old campaign omits the key
+        v = recipe["max_tokens_per_pass"]
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            raise ValueError("recipe max_tokens_per_pass must be a positive integer, or the key absent for no cap "
+                             "(got %r)" % (v,))
     if str(recipe["bf16_reduced_precision_reduction"]) != "0":
         raise ValueError("recipe must set bf16_reduced_precision_reduction = \"0\" (the E0 band was measured OFF)")
     if recipe["row_order"] != "file":

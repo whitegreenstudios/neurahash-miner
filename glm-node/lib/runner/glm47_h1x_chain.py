@@ -2480,6 +2480,53 @@ def make_groups(pairs, micro_batch, pad_id):
             for i in range(0, len(pairs), micro_batch)]
 
 
+def pass_size_for_cap(pairs, micro_batch, max_tokens_per_pass):
+    """3.11.0 --max-tokens-per-pass (tested as mbcap_1208): the micro-batch size for ONE step under a tokens-per-pass cap.
+    None -> `micro_batch` unchanged (today's behaviour exactly). Otherwise, if the normal grouping
+    (consecutive chunks of `micro_batch`) already keeps every chunk's rows x longest-row <= the cap, it is
+    kept. Else the step's rows are split into the FEWEST equal-size consecutive groups, in the existing row
+    order: the largest divisor g of len(pairs) with g < micro_batch such that every chunk satisfies
+    g x max_len(chunk) <= cap (18 -> 9 -> 6 -> 3 -> 2 -> 1). Data-only: a function of the rows' token
+    lengths and the recipe, never of the GPU or free memory, so every PC splits identically. g = 1 is the
+    floor even if a single row is over the cap. The loss is unaffected: layer_major_backward sums the
+    kept-token NLL over ALL groups and divides by the step's total kept tokens (lmbwd_core.py:711), so the
+    split changes only the summation order."""
+    if max_tokens_per_pass is None:
+        return micro_batch
+    cap = int(max_tokens_per_pass)
+    n = len(pairs)
+
+    def fits(g):
+        return all(len(pairs[i:i + g]) * max(len(a) for a, _b in pairs[i:i + g]) <= cap
+                   for i in range(0, n, g))
+    if n == 0 or fits(micro_batch):
+        return micro_batch
+    for g in range(min(micro_batch, n) - 1, 0, -1):
+        if n % g == 0 and fits(g):
+            return g
+    return 1
+
+
+def pass_plan(pairs, g):
+    """(group sizes, padded tokens per pass) of consecutive chunks of g -- the per-step log line."""
+    sizes = [len(pairs[i:i + g]) for i in range(0, len(pairs), g)]
+    padded = [len(pairs[i:i + g]) * max(len(a) for a, _b in pairs[i:i + g]) for i in range(0, len(pairs), g)]
+    return sizes, padded
+
+
+def make_groups_capped(pairs, micro_batch, pad_id, max_tokens_per_pass, log=None, step=None):
+    """make_groups under --max-tokens-per-pass. None -> exactly make_groups(pairs, micro_batch, pad_id), no log."""
+    if max_tokens_per_pass is None:
+        return make_groups(pairs, micro_batch, pad_id)
+    g = pass_size_for_cap(pairs, micro_batch, max_tokens_per_pass)
+    if log is not None:
+        sizes, padded = pass_plan(pairs, g)
+        log("PASS PLAN step %s: passes %d | group sizes %s | padded tokens per pass %s | cap %d%s"
+            % (step, len(sizes), sizes, padded, int(max_tokens_per_pass),
+               " | SPLIT (micro-batch %d -> %d)" % (micro_batch, g) if g != micro_batch else ""))
+    return make_groups(pairs, g, pad_id)
+
+
 def lr_at(step, base_lr, warmup, total_steps=None, schedule="constant"):
     """scratchpad/e5_train.py:314 verbatim: linear warmup, then constant (or cosine to 0)."""
     if warmup > 0 and step <= warmup:
@@ -3125,6 +3172,8 @@ def _train(a, ctx):
                  "micro_batch": a.micro_batch, "fast_attention": bool(a.fast_attention),
                  "g1": [a.g1_max_mean, a.g1_n, a.g1_warmup_skip], "g3_max_misses": a.g3_max_misses,
                  "base": base_id, "model_config_sha": base_id["config_sha"]}
+    if getattr(a, "max_tokens_per_pass", None) is not None:   # mbcap_1208: peers must split identically (step0 VOIDs a
+        init_meta["max_tokens_per_pass"] = int(a.max_tokens_per_pass)   # key on one side); None adds nothing
     if repl:                                         # --exchange replicated (design v2) / diloco: step 0, the loop
         return (_train_diloco if a.exchange == "diloco" else _train_repl)(a, ctx, {"plan": plan, "dims": dims, "log": log, "anchor": anchor, "ns": ns,
                                     "attempt": attempt, "resume_step": resume_step, "gates": gates,
@@ -3202,7 +3251,8 @@ def _train(a, ctx):
             for p in surface.values():
                 p.grad = None
             lr_now = set_lr(opt, step, a, total_steps)
-            loss, st = step_fn(make_groups(srows, a.micro_batch, pad_id))
+            loss, st = step_fn(make_groups_capped(srows, a.micro_batch, pad_id,
+                                                  getattr(a, "max_tokens_per_pass", None), log=log, step=step))
             gn, loc, pn, coef = WG.clip_step(own_params, peer_params, clip_params, a.clip, a.clip_mode)
             check_finite(loss, gn, step)        # never step, publish or copy a NaN
             opt.step()
@@ -10809,7 +10859,8 @@ def _train_repl(a, ctx, E):
         idx = exp.of(t, plan.node)["rows"]
         for p in surface.values():
             p.grad = None
-        groups = make_groups([pairs[i] for i in idx], a.micro_batch, E["pad_id"])
+        groups = make_groups_capped([pairs[i] for i in idx], a.micro_batch, E["pad_id"],
+                                    getattr(a, "max_tokens_per_pass", None), log=log, step=t)
         kept = int(count_kept(groups))
         loss, sw = step_fn(groups)
         nones = repl_grads_to_host(surface, order, hostbuf)    # D2H per tensor: step_s closes after it (G1)
@@ -15123,7 +15174,8 @@ def _train_diloco(a, ctx, E):
         idx = exp.step_rows(t, plan.node)
         for p in surface.values():
             p.grad = None
-        groups = make_groups([pairs[i] for i in idx], a.micro_batch, E["pad_id"])
+        groups = make_groups_capped([pairs[i] for i in idx], a.micro_batch, E["pad_id"],
+                                    getattr(a, "max_tokens_per_pass", None), log=log, step=t)
         kept = int(count_kept(groups))
         loss, sw = step_fn(groups)
         nones = repl_grads_to_host(surface, order, hostbuf)
@@ -17705,6 +17757,9 @@ def build_parser():
                     help="the twin's rows/step; each arm node takes its parity half")
     ap.add_argument("--seq-len", type=int, default=SPEC["seq_len"])
     ap.add_argument("--micro-batch", type=int, default=SPEC["micro_batch"])
+    ap.add_argument("--max-tokens-per-pass", type=int, default=None,
+                    help="3.11.0: cap rows x longest-row per micro-batch pass; a step over it is split "
+                         "into the fewest equal consecutive groups (data-only). Default None = unchanged")
     ap.add_argument("--steps-limit", type=int, default=0, help="0 = all planned steps")
     ap.add_argument("--overfit-items", type=int, default=SPEC["overfit_items"])
     ap.add_argument("--overfit-steps", type=int, default=SPEC["overfit_steps"])

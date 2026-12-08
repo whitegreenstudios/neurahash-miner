@@ -43,8 +43,8 @@ Configuration (no machine paths in the code; every path comes from the environme
                               e5_scimc_train.jsonl); its sha256 must equal the recipe's base_corpus_sha
   NEURAHASH_SEAT_MIN_START_RAM_GIB / NEURAHASH_SEAT_KILL_RAM_GIB   RAM floors (defaults 16/10 GiB, 8 GB class 10/6)
   NEURAHASH_SEAT_PIN_LAYERS / NEURAHASH_SEAT_VRAM_CAP_GB   3.10.2, optional: THIS PC's expert residency -- keep N MoE
-                              layers in VRAM (cap >= 6.0 + 1.125 x N GiB, and the owner's VRAM share rule) instead of
-                              streaming them from disk every step. Placement only: the campaign recipe, the bundle and
+                              layers in VRAM (cap >= 6.4 + 1.125 x N GiB at micro_batch 18, 6.0 + 1.125 x N at 2;
+                              and the owner's VRAM share rule) instead of streaming them from disk every step. Placement only: the campaign recipe, the bundle and
                               every hash are unchanged; unset = the recipe's values (e.g. a 5090: 8 and 16).
   NEURAHASH_SEAT_PROFILE      optional JSON file with the same keys in lower case (runner, config_dir, shard_dir,
                               pack_dir, base_data, min_start_ram_gib, kill_ram_gib); the environment wins over the file
@@ -97,7 +97,13 @@ TEST_SMI_ENV = "NEURAHASH_SEAT_TEST_SMI"        # TESTS ONLY: "gpu name|driver|t
 PUBLIC_CORPUS = {"name": "e5_scimc_train.jsonl",
                  "sha256": "f9b00e91e50d9eea668e6e520d1b0ba5e1228fa5911de7cb4b4b35520fbf85da", "rows": 19792}
 # The shared round's E0 recipe with the public corpus as its base (the E0 replay corpus is not distributed).
-PUBLIC_RECIPE = dict(SB.E0_RECIPE, base_corpus=PUBLIC_CORPUS["name"], base_corpus_sha=PUBLIC_CORPUS["sha256"])
+# 3.11.0: micro_batch 18 (one pass per 18-row step) with a 1620 tokens-per-pass cap (18 x 90, the largest pass
+# measured to fit an 8 GB card under its 6.5 GiB cap; a step over it is split into the fewest equal groups, ~2% of the
+# public corpus' steps, each 2 x 9). Measured 2026-12-08: RTX 4060 91.0 -> 47.7 s/step, RTX 5090 ~40 -> ~19 s/step.
+# A campaign records its recipe at genesis: campaigns made by 3.10.x (micro_batch 2, no cap key) keep running exactly
+# as they were made.
+PUBLIC_RECIPE = dict(SB.E0_RECIPE, micro_batch=18, max_tokens_per_pass=1620,
+                     base_corpus=PUBLIC_CORPUS["name"], base_corpus_sha=PUBLIC_CORPUS["sha256"])
 ENV_KEYS = {"runner": "NEURAHASH_SEAT_RUNNER", "config_dir": "NEURAHASH_SEAT_CONFIG_DIR",
             "shard_dir": "NEURAHASH_SEAT_SHARD_DIR",
             "pack_dir": "NEURAHASH_SEAT_PACK_DIR", "base_data": "NEURAHASH_SEAT_BASE_DATA",
@@ -105,10 +111,15 @@ ENV_KEYS = {"runner": "NEURAHASH_SEAT_RUNNER", "config_dir": "NEURAHASH_SEAT_CON
             # 3.10.2: this PC's expert residency (placement only; unset = the recipe's values, behaviour unchanged)
             "pin_layers": "NEURAHASH_SEAT_PIN_LAYERS", "vram_cap_gb": "NEURAHASH_SEAT_VRAM_CAP_GB"}
 # GLM-4.7-Flash: MoE layers 1..46 can be held resident (the runner pins range(1, 1 + pin_layers)); each resident layer
-# costs ~1.125 GiB of VRAM; with no layer resident a seat peaks at 5.54-5.76 GiB (measured 2026-12-07, 5090).
+# costs ~1.125 GiB of VRAM; with no layer resident a seat peaks at 5.54-5.76 GiB at micro_batch 2 (measured
+# 2026-12-07, 5090). 3.11.0: at micro_batch 18 with the 1620 tokens-per-pass cap the base peak is ~6.36 GiB reserved
+# (measured 2026-12-08: RTX 4060 pin 0 6.359 GiB under its 6.5 cap; RTX 5090 pin 10 17.61 GiB = 6.36 + 10 x 1.125),
+# so a recipe with micro_batch > 2 is checked against SEAT_BASE_PEAK_GIB_WIDE. Unpinned seats are not checked here
+# (the recipe's own cap applies), so the 8 GB class's 6.5 GiB cap is unchanged.
 GLM_MOE_LAYERS = 46
 PIN_LAYER_GIB = 1.125
 SEAT_BASE_PEAK_GIB = 6.0
+SEAT_BASE_PEAK_GIB_WIDE = 6.4
 
 
 def _say(msg):
@@ -341,13 +352,16 @@ def runner_argv(cfg, bundle, *, data, data_sha, n_rows, out_dir, resume_from=Non
             "--ns", rid.replace("_", ""),
             "--steps-limit", str(steps_limit if steps_limit is not None else m["t"] + m["h_steps"]),
             "--rows-per-step", str(rc["rows_per_step"]), "--seq-len", str(rc["seq_len"]),
-            "--micro-batch", str(rc["micro_batch"]), "--seed", str(rc["seed"]), "--n-rows", str(n_rows),
-            "--row-order", rc["row_order"], "--lr", repr(float(rc["lr"])), "--warmup", str(rc["warmup"]),
-            "--lr-schedule", rc["lr_schedule"], "--config-dir", cfg["config_dir"], "--pack-dir", cfg["pack_dir"],
-            "--data", data, "--expect-corpus-sha", data_sha, "--out-dir", out_dir,
-            "--vram-cap", repr(float(rc["vram_cap_gb"] if vram_cap_gb is None else vram_cap_gb)),
-            "--g1-max-mean", repr(float(rc["g1_max_mean"])), "--max-hours", repr(float(rc["max_hours"])),
-            "--pin-layers", str(rc["pin_layers"] if pin_layers is None else int(pin_layers)), "--ckpt-every", "0"]
+            "--micro-batch", str(rc["micro_batch"])]
+    if SB.max_tokens_per_pass_of(rc) is not None:       # 3.11.0: the campaign's cap; an older campaign has none
+        argv += ["--max-tokens-per-pass", str(SB.max_tokens_per_pass_of(rc))]
+    argv += ["--seed", str(rc["seed"]), "--n-rows", str(n_rows),
+              "--row-order", rc["row_order"], "--lr", repr(float(rc["lr"])), "--warmup", str(rc["warmup"]),
+              "--lr-schedule", rc["lr_schedule"], "--config-dir", cfg["config_dir"], "--pack-dir", cfg["pack_dir"],
+              "--data", data, "--expect-corpus-sha", data_sha, "--out-dir", out_dir,
+              "--vram-cap", repr(float(rc["vram_cap_gb"] if vram_cap_gb is None else vram_cap_gb)),
+              "--g1-max-mean", repr(float(rc["g1_max_mean"])), "--max-hours", repr(float(rc["max_hours"])),
+              "--pin-layers", str(rc["pin_layers"] if pin_layers is None else int(pin_layers)), "--ckpt-every", "0"]
     if resume_from:
         argv += ["--resume-from", resume_from]
     return argv
@@ -473,6 +487,11 @@ def start_ram_watchdog(kill_gib, log_path, ram_fn=available_ram_gib, period=2.0,
     return stop
 
 
+def seat_base_peak_gib(recipe):
+    """A seat's measured VRAM peak with no expert layer resident, for this recipe's micro-batch (see the constants)."""
+    return SEAT_BASE_PEAK_GIB if int(recipe["micro_batch"]) <= 2 else SEAT_BASE_PEAK_GIB_WIDE
+
+
 def residency(cfg, recipe, total_gib):
     """This PC's (pin_layers, vram_cap_gb) and why not. 3.10.2: NEURAHASH_SEAT_PIN_LAYERS / NEURAHASH_SEAT_VRAM_CAP_GB
     let a big card keep expert layers resident instead of streaming them every step. They change WHERE weights live,
@@ -485,10 +504,11 @@ def residency(cfg, recipe, total_gib):
     if not 0 <= pin <= GLM_MOE_LAYERS:
         out["why"] = "pin_layers %d outside 0..%d" % (pin, GLM_MOE_LAYERS)
         return out
-    need = SEAT_BASE_PEAK_GIB + PIN_LAYER_GIB * pin
+    base = seat_base_peak_gib(recipe)
+    need = base + PIN_LAYER_GIB * pin
     if pin and cap < need:
         out["why"] = ("pin_layers %d needs a VRAM cap of at least %.2f GiB (%.1f + %.3f x %d); cap is %.2f"
-                      % (pin, need, SEAT_BASE_PEAK_GIB, PIN_LAYER_GIB, pin, cap))
+                      % (pin, need, base, PIN_LAYER_GIB, pin, cap))
         return out
     out["why"] = vram_refusal(total_gib, cap)
     return out

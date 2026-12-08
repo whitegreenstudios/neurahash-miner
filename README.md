@@ -34,15 +34,21 @@ else runs (or that you run from the full node package).
 
 ---
 
-## Alpha 3.11.1 (2026-12-08) — small clean-ups; the runner is unchanged
+## Alpha 3.11.1 (2026-12-08) — small clean-ups and a slightly faster read-ahead; the runner is unchanged
 
 - **Example run card fixed.** `glm-node/examples/run_card.example.json` still passed `--vram-cap-margin 1.25`; it
-  now passes 1.0, the runner default since 3.11.0. Only the example file and its line in glm-node
-  `MANIFEST.sha256` change, so the manifest's own sha256 changes (a Stage-0 card that pins
+  now passes 1.0, the runner default since 3.11.0. This file's and `tools/glm_arc_eval.py`'s (below) lines in
+  glm-node `MANIFEST.sha256` change, so the manifest's own sha256 changes (a Stage-0 card that pins
   `glm_node_manifest_sha256` needs the 3.11.1 value).
 - **Flaky test fixed.** `tests/test_glm_wan_prep_data.py` built its sample documents from Python's `hash()`, which
   is salted per process (`PYTHONHASHSEED`), so about 1 run in 25 left a split too small and the prep stopped.
   The sample is now seeded from sha256: the same documents in every process, and the test checks the same thing.
+- **Read-ahead option 2** (`glm-node/tools/glm_arc_eval.py`, on by default wherever the read-ahead is on): up to
+  two expert layers are read ahead, and at a sweep turnaround the layer just used is served again instead of
+  being re-read. Bit-identical (same losses, grad norms and adapter bytes), no extra pinned RAM. Measured on an
+  RTX 4060: ~2% faster (47.1 vs 48.1 s/step on stall-free steps), a small gain. Off-switch:
+  `NEURAHASH_ST_RA2=0` restores the 3.11.0 read-ahead unchanged. It changes scheduling only, not the bytes, so
+  it is not a change the fingerprint gap below needs to catch.
 - **3.11.0 campaigns are fully compatible.** The runner file is byte-identical (sha256 `6ed2f56e...`), and the
   machine fingerprint hashes only that file, so 3.11.0 and 3.11.1 seats share a campaign.
 - **Known / next:** seeding the inert expert-LoRA init is deferred to the next recipe/runner change (it lives in

@@ -50,12 +50,14 @@ else runs (or that you run from the full node package).
   different caps refuse to start (step 0). A campaign made by 3.10.x (micro_batch 2, no cap) still runs exactly as
   it was made.
 - **3.11.0 campaigns are a new recipe:** their results are not bit-comparable with 3.10.x campaigns (other pass
-  sizes, other summation order), and the runner's sha256 changed (`fbb0eb98...`, glm-node `MANIFEST.sha256` and
+  sizes, other summation order), and the runner's sha256 changed (`6ed2f56e...`, glm-node `MANIFEST.sha256` and
   `manifests/fleet_pins.json` updated), so a 3.11.0 node and a 3.10.x node are a version skew and do not share a
   campaign.
 - **Pinned seats** (`NEURAHASH_SEAT_PIN_LAYERS`, 3.10.2): at micro_batch 18 the seat's base peak is 6.4 GiB, not
   6.0, so the minimum cap for N resident layers is now 6.4 + 1.125 x N GiB (10 layers: 17.65; the RTX 5090 setting
   pin 10 / cap 18 still fits, measured peak 17.61 GiB). Campaigns with micro_batch 2 keep the 6.0 GiB rule.
+- **Linux fix.** On Linux and macOS the runner's relay-cleanup (anchor GC) pass and its relay disk check failed silently (a Windows-only process flag raised an error there), so a Linux node A never freed relay space and refused to start an arm with the relay check on. Both now run on every OS (found by the runner self-test on an Ubuntu pod, check gc-a).
+- **VRAM check margin 1.0 GiB (was 1.25).** The runner's pre-start check allows a --vram-cap up to the card's total minus 1.0 GiB. A cloud RTX 3070 reports 7.656 GiB, so 1.25 refused the recipe's 6.5 GiB cap; at 6.5 it ran cleanly (peak 6.40 GiB reserved, no out-of-memory). The cap itself and its math are unchanged.
 - **Limits:** tested on one RTX 4060 (8 GB) and one RTX 5090 only, on the public corpus. Whether 1620 holds on other
   8 GB cards and drivers is not yet measured; a card that runs out of memory at this cap cannot join a 3.11.0
   campaign until that is known.

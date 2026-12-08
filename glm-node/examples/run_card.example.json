@@ -1,7 +1,7 @@
 {
  "_comment": "EXAMPLE ONLY. The operator sends you the real card for a run. It holds NO secrets. Fields: ns/attempt/nodes = the run; node = your slot letter; argv_common = the training arguments every node must pass identically; p2p = how peers reach each other; peer_pubkeys = every node's PUBLIC signing key (yours comes from `glm_node.py keygen`). This example is the shape of the Stage-0 trial: 3 nodes, the unregistered `trial` profile (member-scoped outcomes), H 2 x 20 steps = 10 rounds, G1 400 s/step on every node, no node ever uses ssh (--no-anchor-gc), node C writes under its own relay namespace (--eph-owner-map C=miner), P2P direct first (ice nohost) then TURN over TCP, the signalling key from NEURAHASH_P2P_SIGNAL_KEY. A real card may also carry glm_node_manifest_sha256 (the whole package).",
  "card_version": 1,
- "runner_sha256": "fbb0eb98e4cd5997f4ffdb61a13d5ca689dc358d8e99fdb35e7a55d525ec1cba",
+ "runner_sha256": "6ed2f56e8210b4d81ff8337be619dcd2856301e706747be5f26be015ce190f28",
  "p2p_transport_sha256": "eca89c4d0f0493caec38d6ae253ff949a221dce32ebb0118292767259b5a81dd",
  "anchor": "http://47.84.93.96:8710",
  "ns": "glm47nodetrial_example",

@@ -261,7 +261,7 @@ itself) — without it the node runs relay-only and still trains. Disable suspen
 | `node_selfcheck.py` | the PASS/FAIL self-check | new |
 | `build_packs.py`, `manifests/packs_manifest.json` | model-file builder and the fleet's sha256 of every file | new; byte-identity of the rebuild proven on layers 1, 23, 46 |
 | `fetch_corpus.py` | corpus rebuild / fetch, sha256-checked | new |
-| `lib/runner/glm47_h1x_chain.py` | the training node | the fleet's Stage-0 runner (sha256 `a2b2158a...`) plus the 3.11.0 tokens-per-pass cap `--max-tokens-per-pass` (default off = a2b2158a's behaviour); sha256 `fbb0eb98...` |
+| `lib/runner/glm47_h1x_chain.py` | the training node | the fleet's Stage-0 runner (sha256 `a2b2158a...`) plus the 3.11.0 tokens-per-pass cap `--max-tokens-per-pass` (default off = a2b2158a's behaviour), the 3.11.0 Linux fix (relay-GC / anchor-df subprocess calls) and the --vram-cap-margin default 1.0 GiB (was 1.25); sha256 `6ed2f56e...` |
 | `lib/runner/p2p_transport.py`, `h1_wire_delta.py`, `diloco_golden_check.py` | P2P transport, wire codec, golden check | byte-identical to the fleet's |
 | `lib/runner/bin/p2psidecar.exe` | the P2P sidecar (Go, pion WebRTC), Windows amd64 | rebuilt from `sidecar/src` (sha256 `be38da9a...`, reproducible) |
 | `lib/*.py`, `tools/*.py` | the node's libraries and the pack reader (raw packs by default; the `nhz1` codec is optional) | byte-identical to the fleet's, except `lib/wan_gradient_chain_ckpt.py`: the fleet's file with only its two anchor-maintenance defaults (the ssh login and the remote store root; 3 source lines) moved to `NEURAHASH_ANCHOR_SSH` / `NEURAHASH_ANCHOR_STORE_ROOT` (unset = off); the operator's own nodes run this same public copy |

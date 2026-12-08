@@ -13,8 +13,8 @@
    "source": "<private repo>/scratchpad/runner_n3_stage0_2026-10-16/diloco_golden_check.py"
   },
   "lib/runner/glm47_h1x_chain.py": {
-   "sha256": "fbb0eb98e4cd5997f4ffdb61a13d5ca689dc358d8e99fdb35e7a55d525ec1cba",
-   "note": "release 3.11.0: the Stage-0 runner a2b2158a plus the tokens-per-pass cap (--max-tokens-per-pass, default None = a2b2158a behaviour; GPU-tested 2026-12-08 on an RTX 4060 and an RTX 5090)",
+   "sha256": "6ed2f56e8210b4d81ff8337be619dcd2856301e706747be5f26be015ce190f28",
+   "note": "release 3.11.0: the Stage-0 runner a2b2158a plus the tokens-per-pass cap (--max-tokens-per-pass, default None = a2b2158a behaviour; GPU-tested 2026-12-08 on an RTX 4060 and an RTX 5090); plus the POSIX fix: the relay-GC and anchor-df subprocess calls pass Windows-only creationflags only on Windows (Linux raised ValueError, selftest gc-a); and the pre-start --vram-cap-margin default 1.25 -> 1.0 GiB (owner 2026-12-08: a cloud RTX 3070 reporting 7.656 GiB runs cap 6.5)",
    "source": "<private repo>/scratchpad/runner_n3_stage0_2026-10-16/glm47_h1x_chain.py + 3.11.0 patch"
   },
   "lib/runner/h1_wire_delta.py": {
@@ -55,5 +55,5 @@
    "source": "<private repo>/tools/sharddiloco_glm_expert.py"
   }
  },
- "runner_set": "3.11.0 2026-12-08 (runner fbb0eb98 = a2b2158a + --max-tokens-per-pass; a2b2158a = Stage-0 2026-10-16 = 87b73d0c + two self-test fixture fixes, build_runner_fix2.py; evidence logs_fix_1016)"
+ "runner_set": "3.11.0 2026-12-08 (runner 6ed2f56e = a2b2158a + --max-tokens-per-pass + POSIX creationflags fix + vram-cap margin 1.0; a2b2158a = Stage-0 2026-10-16 = 87b73d0c + two self-test fixture fixes, build_runner_fix2.py; evidence logs_fix_1016)"
 }

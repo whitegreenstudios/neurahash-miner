@@ -34,6 +34,34 @@ else runs (or that you run from the full node package).
 
 ---
 
+## Alpha 3.11.0 (2026-12-08) — faster GPU seats: 18 rows per pass with a tokens-per-pass cap (new campaign recipe)
+
+- **The public recipe now trains 18 rows per pass** (`micro_batch` 18, was 2) **with a cap of 1620 tokens per
+  pass** (`max_tokens_per_pass`, rows x longest row). Measured on the public corpus: RTX 4060 91.0 -> 47.7 s/step,
+  RTX 5090 about 40 -> about 19 s/step. The 8 GB class keeps its 6.5 GiB VRAM cap (peak 6.36 GiB reserved).
+- **The cap.** A new runner flag, `--max-tokens-per-pass`, splits a step whose 18-row pass would exceed the cap into
+  the fewest equal groups, in the same row order (on the public corpus 21 of 1,099 steps, about 2%, each as 2 x 9;
+  a split step takes about 48 s on the 4060 and about 24 s on the 5090). The split depends only on the rows' token
+  lengths, never on the GPU or free memory, so every PC splits the same way. The loss is the same average (one
+  kept-token count for the whole step); only the order of the sum changes on split steps. Unset = the old runner
+  exactly (checked tensor-identical on all 1,099 steps of the public corpus).
+- **A campaign carries its own recipe.** Genesis writes `micro_batch` and `max_tokens_per_pass` into the campaign
+  manifest and every seat bundle; a seat always runs the campaign's values, never local ones. Two runner nodes with
+  different caps refuse to start (step 0). A campaign made by 3.10.x (micro_batch 2, no cap) still runs exactly as
+  it was made.
+- **3.11.0 campaigns are a new recipe:** their results are not bit-comparable with 3.10.x campaigns (other pass
+  sizes, other summation order), and the runner's sha256 changed (`6ed2f56e...`, glm-node `MANIFEST.sha256` and
+  `manifests/fleet_pins.json` updated), so a 3.11.0 node and a 3.10.x node are a version skew and do not share a
+  campaign.
+- **Pinned seats** (`NEURAHASH_SEAT_PIN_LAYERS`, 3.10.2): at micro_batch 18 the seat's base peak is 6.4 GiB, not
+  6.0, so the minimum cap for N resident layers is now 6.4 + 1.125 x N GiB (10 layers: 17.65; the RTX 5090 setting
+  pin 10 / cap 18 still fits, measured peak 17.61 GiB). Campaigns with micro_batch 2 keep the 6.0 GiB rule.
+- **Linux fix.** On Linux and macOS the runner's relay-cleanup (anchor GC) pass and its relay disk check failed silently (a Windows-only process flag raised an error there), so a Linux node A never freed relay space and refused to start an arm with the relay check on. Both now run on every OS (found by the runner self-test on an Ubuntu pod, check gc-a).
+- **VRAM check margin 1.0 GiB (was 1.25).** The runner's pre-start check allows a --vram-cap up to the card's total minus 1.0 GiB. A cloud RTX 3070 reports 7.656 GiB, so 1.25 refused the recipe's 6.5 GiB cap; at 6.5 it ran cleanly (peak 6.40 GiB reserved, no out-of-memory). The cap itself and its math are unchanged.
+- **Limits:** tested on one RTX 4060 (8 GB) and one RTX 5090 only, on the public corpus. Whether 1620 holds on other
+  8 GB cards and drivers is not yet measured; a card that runs out of memory at this cap cannot join a 3.11.0
+  campaign until that is known.
+
 ## Alpha 3.10.2 (2026-12-07) — GPU seat fixes (the all-in-one node stays test-only, default off)
 
 - **A stopped miner now takes its GPU seat with it.** Before, stopping `sr_miner` left its `tools/sr_seat.py` child

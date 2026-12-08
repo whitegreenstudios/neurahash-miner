@@ -2480,6 +2480,53 @@ def make_groups(pairs, micro_batch, pad_id):
             for i in range(0, len(pairs), micro_batch)]
 
 
+def pass_size_for_cap(pairs, micro_batch, max_tokens_per_pass):
+    """3.11.0 --max-tokens-per-pass (tested as mbcap_1208): the micro-batch size for ONE step under a tokens-per-pass cap.
+    None -> `micro_batch` unchanged (today's behaviour exactly). Otherwise, if the normal grouping
+    (consecutive chunks of `micro_batch`) already keeps every chunk's rows x longest-row <= the cap, it is
+    kept. Else the step's rows are split into the FEWEST equal-size consecutive groups, in the existing row
+    order: the largest divisor g of len(pairs) with g < micro_batch such that every chunk satisfies
+    g x max_len(chunk) <= cap (18 -> 9 -> 6 -> 3 -> 2 -> 1). Data-only: a function of the rows' token
+    lengths and the recipe, never of the GPU or free memory, so every PC splits identically. g = 1 is the
+    floor even if a single row is over the cap. The loss is unaffected: layer_major_backward sums the
+    kept-token NLL over ALL groups and divides by the step's total kept tokens (lmbwd_core.py:711), so the
+    split changes only the summation order."""
+    if max_tokens_per_pass is None:
+        return micro_batch
+    cap = int(max_tokens_per_pass)
+    n = len(pairs)
+
+    def fits(g):
+        return all(len(pairs[i:i + g]) * max(len(a) for a, _b in pairs[i:i + g]) <= cap
+                   for i in range(0, n, g))
+    if n == 0 or fits(micro_batch):
+        return micro_batch
+    for g in range(min(micro_batch, n) - 1, 0, -1):
+        if n % g == 0 and fits(g):
+            return g
+    return 1
+
+
+def pass_plan(pairs, g):
+    """(group sizes, padded tokens per pass) of consecutive chunks of g -- the per-step log line."""
+    sizes = [len(pairs[i:i + g]) for i in range(0, len(pairs), g)]
+    padded = [len(pairs[i:i + g]) * max(len(a) for a, _b in pairs[i:i + g]) for i in range(0, len(pairs), g)]
+    return sizes, padded
+
+
+def make_groups_capped(pairs, micro_batch, pad_id, max_tokens_per_pass, log=None, step=None):
+    """make_groups under --max-tokens-per-pass. None -> exactly make_groups(pairs, micro_batch, pad_id), no log."""
+    if max_tokens_per_pass is None:
+        return make_groups(pairs, micro_batch, pad_id)
+    g = pass_size_for_cap(pairs, micro_batch, max_tokens_per_pass)
+    if log is not None:
+        sizes, padded = pass_plan(pairs, g)
+        log("PASS PLAN step %s: passes %d | group sizes %s | padded tokens per pass %s | cap %d%s"
+            % (step, len(sizes), sizes, padded, int(max_tokens_per_pass),
+               " | SPLIT (micro-batch %d -> %d)" % (micro_batch, g) if g != micro_batch else ""))
+    return make_groups(pairs, g, pad_id)
+
+
 def lr_at(step, base_lr, warmup, total_steps=None, schedule="constant"):
     """scratchpad/e5_train.py:314 verbatim: linear warmup, then constant (or cosine to 0)."""
     if warmup > 0 and step <= warmup:
@@ -3125,6 +3172,8 @@ def _train(a, ctx):
                  "micro_batch": a.micro_batch, "fast_attention": bool(a.fast_attention),
                  "g1": [a.g1_max_mean, a.g1_n, a.g1_warmup_skip], "g3_max_misses": a.g3_max_misses,
                  "base": base_id, "model_config_sha": base_id["config_sha"]}
+    if getattr(a, "max_tokens_per_pass", None) is not None:   # mbcap_1208: peers must split identically (step0 VOIDs a
+        init_meta["max_tokens_per_pass"] = int(a.max_tokens_per_pass)   # key on one side); None adds nothing
     if repl:                                         # --exchange replicated (design v2) / diloco: step 0, the loop
         return (_train_diloco if a.exchange == "diloco" else _train_repl)(a, ctx, {"plan": plan, "dims": dims, "log": log, "anchor": anchor, "ns": ns,
                                     "attempt": attempt, "resume_step": resume_step, "gates": gates,
@@ -3202,7 +3251,8 @@ def _train(a, ctx):
             for p in surface.values():
                 p.grad = None
             lr_now = set_lr(opt, step, a, total_steps)
-            loss, st = step_fn(make_groups(srows, a.micro_batch, pad_id))
+            loss, st = step_fn(make_groups_capped(srows, a.micro_batch, pad_id,
+                                                  getattr(a, "max_tokens_per_pass", None), log=log, step=step))
             gn, loc, pn, coef = WG.clip_step(own_params, peer_params, clip_params, a.clip, a.clip_mode)
             check_finite(loss, gn, step)        # never step, publish or copy a NaN
             opt.step()
@@ -5071,7 +5121,7 @@ def anchor_free_gb(timeout=60):
         return None
     try:
         r = subprocess.run(ANCHOR_GC["ssh"] + ["df --output=avail -B1 / | tail -1"], capture_output=True,
-                           encoding="utf-8", errors="replace", timeout=timeout, creationflags=0x08000000)
+                           encoding="utf-8", errors="replace", timeout=timeout, creationflags=(0x08000000 if os.name == "nt" else 0))
         return int((r.stdout or "").strip().splitlines()[-1].strip()) / 1e9    # df's output, not the corpus
     except Exception:                                                    # noqa: BLE001
         return None
@@ -5100,7 +5150,7 @@ def run_anchor_gc(ns, below, log, timeout=120, cmd=None, root=None, allow=None, 
         argv = (ANCHOR_GC["ssh"] + ["python3", "-"]) if cmd is None else list(cmd)
         r = subprocess.run(argv + [ns, str(int(below))], input=script,
                            capture_output=True, encoding="utf-8", errors="replace", timeout=timeout,
-                           creationflags=0x08000000)
+                           creationflags=(0x08000000 if os.name == "nt" else 0))
         out = None
         for line in (r.stdout or "").splitlines():                      # the GC's stdout, not the corpus
             if line.startswith("GCJSON "):
@@ -10809,7 +10859,8 @@ def _train_repl(a, ctx, E):
         idx = exp.of(t, plan.node)["rows"]
         for p in surface.values():
             p.grad = None
-        groups = make_groups([pairs[i] for i in idx], a.micro_batch, E["pad_id"])
+        groups = make_groups_capped([pairs[i] for i in idx], a.micro_batch, E["pad_id"],
+                                    getattr(a, "max_tokens_per_pass", None), log=log, step=t)
         kept = int(count_kept(groups))
         loss, sw = step_fn(groups)
         nones = repl_grads_to_host(surface, order, hostbuf)    # D2H per tensor: step_s closes after it (G1)
@@ -14584,7 +14635,10 @@ def arm_relay_token(a, log):
 
 
 # ------------------------------------------------------------------------------- #4 a VRAM cap the card can hold
-VRAM_CAP_MARGIN_GIB = 1.25           # #4: the card's total minus this is the largest --vram-cap (an 8 GB card: 6.75)
+VRAM_CAP_MARGIN_GIB = 1.0            # #4: the card's total minus this is the largest --vram-cap (an 8 GB card: 7.00;
+#                                      a cloud RTX 3070 that reports 7.656 GiB: 6.66). 3.11.0 (owner 2026-12-08): 1.25 ->
+#                                      1.0, as 1.25 refused the 8 GB recipe cap 6.5 on that 3070 (max 6.41) while 6.5
+#                                      ran there cleanly (peak reserved 6.36-6.40 GiB, 0 OOM). Only this pre-start check.
 
 
 _S0_PROBE = ("import torch\n"
@@ -14633,14 +14687,15 @@ def vram_cap_problems(cap_gib, total_bytes, margin_gib=VRAM_CAP_MARGIN_GIB):
     mx = total - margin
     if cap > mx + 1e-9:
         return ["--vram-cap %.2f GiB exceeds this card's %.2f GiB total minus the %.2f GiB margin (max %.2f GiB): pass "
-                "an explicit --vram-cap <= %.2f (e.g. 6.5 on an 8 GB card, the registered node-B value)"
-                % (cap, total, margin, mx, mx)]
+                "an explicit --vram-cap <= %.2f%s"
+                % (cap, total, margin, mx, mx, " (e.g. 6.5, the 8 GB recipe value)" if mx >= 6.5 - 1e-9 else
+                   " (this card is below the 8 GB recipe's 6.5 GiB cap at this margin)")]
     return []
 
 
 def vram_cap_preflight(a, log, total_fn=None):
     """#4: refuse (SetupAbort, exit 2) BEFORE the anchor exists, so a refused node publishes no marker and its peers are
-    not affected. Explicit valid caps on our cards are unchanged (5090 31.84 GiB: max 30.59; 4060 7.996 GiB: 6.75)."""
+    not affected. Explicit valid caps on our cards are unchanged (5090 31.84 GiB: max 30.84; 4060 7.996 GiB: 7.00; 3070 7.656 GiB: 6.66)."""
     m = getattr(a, "vram_cap_margin", None)
     margin = VRAM_CAP_MARGIN_GIB if m is None else float(m)
     total = (total_fn or stage0_device_total_bytes)()
@@ -15123,7 +15178,8 @@ def _train_diloco(a, ctx, E):
         idx = exp.step_rows(t, plan.node)
         for p in surface.values():
             p.grad = None
-        groups = make_groups([pairs[i] for i in idx], a.micro_batch, E["pad_id"])
+        groups = make_groups_capped([pairs[i] for i in idx], a.micro_batch, E["pad_id"],
+                                    getattr(a, "max_tokens_per_pass", None), log=log, step=t)
         kept = int(count_kept(groups))
         loss, sw = step_fn(groups)
         nones = repl_grads_to_host(surface, order, hostbuf)
@@ -16971,7 +17027,7 @@ def role_selftest(a):
                        "kv_lora_rank": rd["kv_lora_rank"], "qk_nope_head_dim": rd["qk_nope"],
                        "qk_rope_head_dim": rd["qk_rope"], "v_head_dim": rd["v_head"]}, fh)
         # --vram-cap 2.0: this case tests the resume-mismatch refusal and never allocates, so an explicit small
-        # cap keeps it card-independent (the STAGE0 #4 preflight, margin 1.25 GiB, refuses the 23.0 default on
+        # cap keeps it card-independent (the STAGE0 #4 preflight, margin 1.0 GiB, refuses the 23.0 default on
         # every 8 GB card before the refusal under test is reached; measured on the 4060 2026-10-16 00:30).
         argvE = ["--mode", "twin", "--config-dir", cfg_dir, "--out-dir", out_e, "--resume-from", tmpE,
                  "--expert-targets", "gate_up_down", "--run-id", "selftest_resume", "--vram-cap", "2.0"]
@@ -17705,6 +17761,9 @@ def build_parser():
                     help="the twin's rows/step; each arm node takes its parity half")
     ap.add_argument("--seq-len", type=int, default=SPEC["seq_len"])
     ap.add_argument("--micro-batch", type=int, default=SPEC["micro_batch"])
+    ap.add_argument("--max-tokens-per-pass", type=int, default=None,
+                    help="3.11.0: cap rows x longest-row per micro-batch pass; a step over it is split "
+                         "into the fewest equal consecutive groups (data-only). Default None = unchanged")
     ap.add_argument("--steps-limit", type=int, default=0, help="0 = all planned steps")
     ap.add_argument("--overfit-items", type=int, default=SPEC["overfit_items"])
     ap.add_argument("--overfit-steps", type=int, default=SPEC["overfit_steps"])
@@ -17746,7 +17805,7 @@ def build_parser():
     ap.add_argument("--tape-root", default="", help="DiskTape root; empty = RamTape (host RAM)")
     ap.add_argument("--vram-cap", type=float, default=23.0,
                     help="GiB, applied BEFORE the first CUDA call. STAGE0 #4: refused before the relay is touched when "
-                         "above the card's total memory minus --vram-cap-margin (an 8 GB card: <= 6.75)")
+                         "above the card's total memory minus --vram-cap-margin (an 8 GB card: <= 7.00)")
     ap.add_argument("--vram-cap-margin", type=float, default=None,
                     help="STAGE0 #4: GiB the --vram-cap check keeps free on the card (default %.2f; 0.25 = the "
                          "reader's own physical rule)" % VRAM_CAP_MARGIN_GIB)
@@ -19769,6 +19828,7 @@ _S0_PROBE_ARGV = ["--mode", "arm", "--nodes", "3", "--node", "C", "--exchange", 
                   "--attempt", "1", "--run-id", "s0probe", "--diloco-profile", "test", "--part-codec", "bf16hi-xz1",
                   "--anchor", "http://127.0.0.1:9", "--attn-rank", "2", "--expert-rank", "1"]
 _S0_GIB_5090, _S0_GIB_8GB = int(31.84 * (1 << 30)), 8188 * (1 << 20)
+_S0_GIB_3070, _S0_GIB_74 = int(7.656 * (1 << 30)), int(7.4 * (1 << 30))     # 3.11.0: cloud RTX 3070 / a smaller card
 
 
 def _s0_token(G, quiet):
@@ -19788,13 +19848,18 @@ def _s0_token(G, quiet):
 
 
 def _s0_vram_table(G, quiet):
-    """#4 (s0-vram): --vram-cap <= the card's total - 1.25 GiB: the registered caps pass on our cards (5090 9.5 / the
-    old 23.0 default; 4060 6.5), 23.0 and 6.8 are refused on an 8 GB card, no CUDA device is refused."""
+    """#4 (s0-vram): --vram-cap <= the card's total - 1.0 GiB (3.11.0; was 1.25): the registered caps pass on our cards
+    (6.5 also on a cloud RTX 3070 reporting 7.656 GiB, which the old 1.25 refused; 6.5 on a 7.4 GiB card is still
+    refused); (5090 9.5 / the
+    old 23.0 default; 4060 6.5), 23.0 and 7.2 are refused on an 8 GB card, no CUDA device is refused."""
     t = OrderedDict([("9.5 on the 5090", (9.5, _S0_GIB_5090)), ("23.0 on the 5090", (23.0, _S0_GIB_5090)),
                      ("6.5 on an 8 GB card", (6.5, _S0_GIB_8GB)), ("23.0 on an 8 GB card", (23.0, _S0_GIB_8GB)),
-                     ("6.8 on an 8 GB card", (6.8, _S0_GIB_8GB)), ("6.5 without CUDA", (6.5, None))])
+                     ("7.2 on an 8 GB card", (7.2, _S0_GIB_8GB)), ("6.5 without CUDA", (6.5, None)),
+                     ("6.5 on a 7.656 GiB RTX 3070", (6.5, _S0_GIB_3070)), ("6.5 on a 7.4 GiB card", (6.5, _S0_GIB_74))])
     got = OrderedDict((k, bool(G.vram_cap_problems(c, tb))) for k, (c, tb) in t.items())
-    want = [False, False, False, True, True, True]
+    want = [False, False, False, True, True, True, False, True]
+    got["6.5 on the 3070 at the old 1.25 margin (refused)"] = bool(G.vram_cap_problems(6.5, _S0_GIB_3070, 1.25))
+    want.append(True)
     return list(got.values()) == want, json.dumps(got)
 
 
@@ -19805,7 +19870,7 @@ def _s0_vram_train(G, quiet):
     r_def = _s0_train_probe(G, _S0_PROBE_ARGV, "tok", _S0_GIB_8GB)
     r_65 = _s0_train_probe(G, _S0_PROBE_ARGV + ["--vram-cap", "6.5"], "tok", _S0_GIB_8GB)
     r_74 = _s0_train_probe(G, _S0_PROBE_ARGV + ["--vram-cap", "7.4", "--vram-cap-margin", "0.25"], "tok", _S0_GIB_8GB)
-    cond = (r_def[0] == "refused" and "VRAM cap REFUSED" in r_def[1] and "max 6.75" in r_def[1]
+    cond = (r_def[0] == "refused" and "VRAM cap REFUSED" in r_def[1] and "max 7.00" in r_def[1]
             and r_65 == ("anchor", "tok") and r_74 == ("anchor", "tok"))
     return cond, "8 GB + default 23.0 -> %s | 6.5 -> %s | 7.4 with margin 0.25 -> %s" % (
         (r_def[0], str(r_def[1])[:90]), r_65[0], r_74[0])
@@ -20670,7 +20735,7 @@ _S0_CASES = (
      _s0_p2p_odd, True),
     ("(s0-token) #3 no relay token -> refused before the anchor; --allow-demo-token / a token proceed", _s0_token,
      True),
-    ("(s0-vram) #4 --vram-cap vs the card: the registered caps pass, 23.0 / 6.8 on 8 GB and no CUDA are refused",
+    ("(s0-vram) #4 --vram-cap vs the card: the registered caps pass (6.5 also on a 7.656 GiB 3070), 23.0 / 7.2 on 8 GB, 6.5 on 7.4 GiB and no CUDA are refused",
      _s0_vram_table, True),
     ("(s0-vram-train) #4 the 23.0 default on an 8 GB card is refused before the anchor; 6.5 passes", _s0_vram_train,
      True),

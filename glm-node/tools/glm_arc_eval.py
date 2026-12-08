@@ -2881,6 +2881,596 @@ def _codec_attach(s, log=_log):
     return True
 
 
+# ================================================= option 3 (STAGING opt3c_1208): NEURAHASH_ST_GPU4=1, GPU-decoded packs
+# docs/research/STREAMING_8GB_SCOPE_2026-12-08.md option 3, Stage 3c; STREAMING_OPT3_DECODE_2026-12-08.md (Stage 3b).
+# Each streamed slab is read from a lossless "nibble-4" copy of its pack, `<gpu4 dir>/layer_L.nb4` (tools/nb4_codec.py:
+# 1.332x fewer bytes), into the read-ahead's PINNED host buffer, copied COMPRESSED to the GPU through a fixed
+# double-buffered VRAM staging area (2 x (C/2 codes + C lo + escapes), C = 4 Mi elements -> 12.1 MiB, allocated ONCE at
+# build, inside the VRAM cap), and decoded ON THE GPU by a kernel compiled at run time with torch's bundled NVRTC
+# (torch.cuda._compile_kernel) straight into the slab's device tensors -- allocated exactly as `.to(device)` allocates
+# them, one per tensor in the pack's file order. Fewer bytes from disk AND over PCIe.
+#
+# THE BYTES CANNOT MOVE. (1) The converter decoded every file it wrote with an independent numpy decoder and matched the
+# raw pack's sha256 before listing it in `nb4_set.json`. (2) At build, the set must MATCH: every managed layer listed,
+# file size and the sha256 of its JSON header equal to the manifest, source name/size/sha256 equal, the raw pack present
+# with the stamp the manifest recorded and the identical safetensors header bytes. Anything else -> NOT started, logged,
+# today's path. (3) Every decode computes, on the GPU, a 64-bit position-keyed checksum of each decoded tensor and
+# compares it with the value the converter computed from the RAW bytes (the converter already sha256-checked every file
+# it wrote); NEURAHASH_ST_GPU4_VERIFY=first ALSO copies each layer's first decode back and sha256-checks it (opt-in: ~2.7
+# s/layer once per process on the 4060). A mismatch,
+# a malformed escape index, a header that differs from the build's, or a raw pack that changed since the build REFUSES
+# that layer for the rest of the run: logged loudly, and the raw pack is served instead (today's `_read`). A corrupted
+# file is never trained on. (4) The kernel is compiled and run on a synthetic slab (decode + checksum, and a corrupted
+# copy must be detected) BEFORE the first step; if compiling or that self-test fails, gpu4 is NOT started (logged
+# loudly) and today's path runs.
+#
+# NEURAHASH_ST_GPU4          "1" -> on (when a matching set exists); unset/"0" -> NOTHING below runs (default OFF here).
+# NEURAHASH_ST_GPU4_DIR      the set's directory; default `<pack_dir>_c4`.
+# NEURAHASH_ST_GPU4_CHUNK_MI staging chunk in Mi ELEMENTS (bf16 words): 1/2/4/8/16, default 4. Staging = 3 bytes per
+#                            element of chunk (2 buffers x (C/2 codes + C lo)) + escapes: 4 -> 12.1 MiB, 8 -> 24.1 MiB.
+# NEURAHASH_ST_GPU4_VERIFY   "cksum" (default: GPU checksum on every decode) or "first" (+ first-use sha256).
+# NEURAHASH_ST_GPU4_TIMING   "1": per-chunk CUDA events -> H2D / decode / checksum milliseconds in the summary.
+# With NEURAHASH_ST_PREFETCH=1 the opt2 read-ahead (2 ahead + turnaround reuse) reads the COMPRESSED files; a miss reads
+# synchronously into a pageable buffer. Not combined (logged): the nhz1 codec, lever 1, the host-RAM tier, `_read`
+# overrides (PrefixStreamer), a non-CUDA target.
+ENV_ST_GPU4 = "NEURAHASH_ST_GPU4"
+ENV_ST_GPU4_DIR = "NEURAHASH_ST_GPU4_DIR"
+ENV_ST_GPU4_CHUNK_MI = "NEURAHASH_ST_GPU4_CHUNK_MI"
+ENV_ST_GPU4_VERIFY = "NEURAHASH_ST_GPU4_VERIFY"
+ENV_ST_GPU4_TIMING = "NEURAHASH_ST_GPU4_TIMING"
+_G4_SHA_CHUNK = 64 << 20
+
+
+def _st_gpu4_requested(env=None):
+    """Is NEURAHASH_ST_GPU4 set to anything other than unset/"0"? False -> nothing below runs."""
+    return str((os.environ if env is None else env).get(ENV_ST_GPU4, "") or "").strip() not in ("", "0")
+
+
+def _st_nb4_module():
+    import hashlib
+    import nb4_codec as mod
+    f = os.path.abspath(mod.__file__)
+    with open(f, "rb") as fh:
+        sha = hashlib.sha256(fh.read()).hexdigest()[:16]
+    return mod, f, sha
+
+
+def _st_g4_read_into(path, mv, threads):
+    """The WHOLE .nb4 file plain-read into mv[0:size] (threads > 1: disjoint ranges, a handle per worker -- the same
+    helpers as `_st_read`). Returns (header parsed FROM THE BYTES READ, stamp taken before the open); (None, stamp)
+    when the file does not fit. Never touches CUDA (the read-ahead worker calls it)."""
+    import nb4_codec as mod
+    stamp = _st_file_stamp(path)
+    size = stamp[0]
+    if size > len(mv):
+        return None, stamp
+    dst = mv[:size]
+    pieces = _st_plan_pieces(0, dst, max(1, int(threads)))
+    try:
+        _st_read_pieces(path, pieces, max(1, int(threads)), "nb4 %s" % os.path.basename(path))
+    finally:
+        for _o, piece in pieces:
+            piece.release()
+        dst.release()
+    return mod.parse_header_bytes(mv, path), stamp
+
+
+class _G4Refused(Exception):
+    """A .nb4 slab that failed a check: the layer is served from its raw pack for the rest of the run."""
+
+
+class _G4Codec(object):
+    """gpu4's half of ExpertStreamer: the build-time set check, the kernels + staging, the decode, the checks, counters.
+    Consumer-thread only, except `read_into` (CPU only)."""
+
+    def __init__(self, mod, cdir, names, device, chunk, verify, timing, log=_log):
+        self.mod = mod
+        self.cdir = cdir
+        self.names = tuple(names)
+        self.device = device
+        self.C = int(chunk)
+        self.verify = verify
+        self.timing = bool(timing)
+        self.log = log
+        self._hdr = {}                             # path -> the Header the build bound
+        self._raw = {}                             # path -> (raw pack path, its stamp in the manifest)
+        self.max_file = 0
+        self.cap = 0
+        self.stored = self.decoded = 0
+        self.refused = {}                          # L -> why
+        self._sha_done = set()
+        self.n_ra = self.n_sync = self.tier_bypass = 0
+        self.bytes_in = self.bytes_out = 0
+        self.wall_s = self.sha_s = 0.0
+        self.h2d_ms = self.kern_ms = self.cks_ms = 0.0
+        self.sha_checks = self.cks_checks = 0
+        self.stg = None
+        self.staging_bytes = 0
+        self.closed = False
+
+    def path(self, L):
+        return os.path.join(self.cdir, "layer_%d.nb4" % L)
+
+    # ------------------------------------------------------------------ build
+    def check(self, layers, pack_dir):
+        """(True, None) iff a matching, sha-bound set covers every managed layer; else (False, why)."""
+        mod = self.mod
+        try:
+            s = mod.load_set(self.cdir)
+        except Exception as e:                                                # noqa: BLE001
+            return False, "no readable set manifest %s (%s: %s)" % (os.path.join(self.cdir, mod.SET_NAME),
+                                                                     type(e).__name__, _ascii(e)[:160])
+        for L in layers:
+            fn = "layer_%d.nb4" % L
+            p = os.path.join(self.cdir, fn)
+            e = s.get("layers", {}).get(fn)
+            if e is None:
+                return False, "layer %d is not in the set manifest" % L
+            if not os.path.isfile(p):
+                return False, "%s is missing" % p
+            try:
+                size = os.path.getsize(p)
+                h = mod.read_header(p)
+            except Exception as ex:                                           # noqa: BLE001
+                return False, "%s unreadable (%s: %s)" % (fn, type(ex).__name__, _ascii(ex)[:160])
+            if size != e["size"] or size != h.file_size:
+                return False, "%s: size %d, manifest %d, header %d" % (fn, size, e["size"], h.file_size)
+            if h.sha != e["header_sha256"]:
+                return False, "%s: header sha256 %s != manifest %s" % (fn, h.sha[:16], e["header_sha256"][:16])
+            src = h.source
+            if src["name"] != "layer_%d.safetensors" % L or src["sha256"] != e["source"]["sha256"] \
+                    or src["size"] != e["source"]["size"]:
+                return False, "%s: source binding differs from the manifest" % fn
+            if sorted(t["name"] for t in h.tensors) != sorted(self.names):
+                return False, "%s: tensors %s" % (fn, [t["name"] for t in h.tensors])
+            if self.C % h.G or self.C % 8 or self.C not in h.esc_max:
+                return False, "%s: chunk %d is not usable with group %d" % (fn, self.C, h.G)
+            raw = _pack_path(pack_dir, L)
+            if not os.path.isfile(raw):
+                return False, "raw pack %s missing (a refused layer would have nothing to fall back to)" % raw
+            st = _st_file_stamp(raw)
+            if list(st) != list(e["source"]["stamp"]) or st[0] != src["size"]:
+                return False, "raw pack %s stamp %s != the converted one %s (changed or copied since)" \
+                    % (raw, list(st), e["source"]["stamp"])
+            hb = h.source_header_bytes()
+            with open(raw, "rb") as fh:
+                if fh.read(len(hb)) != hb:
+                    return False, "raw pack %s header bytes differ from the converted one" % raw
+            self._hdr[p] = h
+            self._raw[p] = (raw, tuple(st))
+            self.max_file = max(self.max_file, size)
+            self.cap = max(self.cap, h.esc_max[self.C])
+            self.stored += size
+            self.decoded += sum(2 * t["n"] for t in h.tensors)
+        return True, None
+
+    def start(self):
+        """Compile the kernels, allocate the staging, and run the decoder on a synthetic slab: decode == source bytes,
+        GPU checksum == numpy checksum, and a corrupted copy is detected. Raises on any failure."""
+        import torch
+        dev = torch.device(self.device)
+        t0 = time.time()
+        self.k_dec = torch.cuda._compile_kernel(self.mod.KSRC, "nb4_dec")
+        self.k_esc = torch.cuda._compile_kernel(self.mod.KSRC, "nb4_esc")
+        self.k_cks = torch.cuda._compile_kernel(self.mod.KSRC, "nb4_cks")
+        t_comp = time.time() - t0
+        self.cs = torch.cuda.Stream(dev)
+        self.ks = torch.cuda.Stream(dev)
+        self.copied = [torch.cuda.Event() for _ in range(2)]
+        self.done = [torch.cuda.Event() for _ in range(2)]
+        self.end = torch.cuda.Event()
+        a0 = torch.cuda.memory_allocated(dev)
+        self.ck = torch.zeros(4, dtype=torch.int64, device=dev)
+        self.stg = self._alloc_staging(self.C, max(4096, 2 * self.cap), dev)
+        self.staging_bytes = torch.cuda.memory_allocated(dev) - a0
+        # ---- self-test on a synthetic slab, through the same pipeline and the same staging
+        n, G = 3 * 16384, 4096
+        raw = self.mod.synth_bf16(n, 1208)
+        e = self.mod.encode_tensor(raw, G)
+        want = self.mod.cksum_words(raw)
+        if e["n_esc"] == 0 or self.mod.esc_max_by_chunk(e["idx"], G, n)[str(16384)] > self.stg["cap"]:
+            raise RuntimeError("gpu4 self-test fixture unusable")
+        sec = (torch.from_numpy(e["codes"]), torch.from_numpy(e["lo"]), torch.from_numpy(e["pos"]),
+               torch.from_numpy(e["val"]), e["idx"])
+        out = torch.empty(n, dtype=torch.bfloat16, device=dev)
+        ref = torch.from_numpy(raw.copy()).to(dev)
+        res = []
+        for corrupt in (False, True):
+            codes = sec[0].clone()
+            if corrupt:
+                codes[100] ^= 1
+            self.ks.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(self.ks):
+                self.ck.zero_()
+            self._run_tensor(codes, sec[1], sec[2], sec[3], sec[4], n, G, out.view(torch.uint8), 16384, 0, 0, None)
+            self.end.record(self.ks)
+            self.end.synchronize()
+            torch.cuda.current_stream(dev).wait_stream(self.ks)
+            got = int(self.ck[0].item()) & ((1 << 64) - 1)
+            res.append((bool(torch.equal(out.view(torch.uint8), ref)), got == want))
+        del out, ref
+        if res[0] != (True, True) or res[1] != (False, False):
+            raise RuntimeError("gpu4 self-test failed: clean (equal, cksum) %s, corrupted %s (want (True, True), "
+                               "(False, False))" % (res[0], res[1]))
+        self.log("[arc/gpu4] kernels compiled by NVRTC in %.2fs (nb4_codec KSRC sha256 %s) | self-test on a synthetic "
+                 "slab: decode bit-equal, GPU checksum == numpy checksum, a corrupted copy detected | staging %.2f MiB "
+                 "allocated (chunk %d elements, escape cap %d)"
+                 % (t_comp, self.mod.KSRC_SHA[:16], self.staging_bytes / float(1 << 20), self.C, self.stg["cap"]))
+
+    def _alloc_staging(self, C, cap, dev):
+        import torch
+        return {"codes": [torch.empty(C // 2, dtype=torch.uint8, device=dev) for _ in range(2)],
+                "lo": [torch.empty(C, dtype=torch.uint8, device=dev) for _ in range(2)],
+                "pos": [torch.empty(cap, dtype=torch.int32, device=dev) for _ in range(2)],
+                "val": [torch.empty(cap, dtype=torch.uint8, device=dev) for _ in range(2)],
+                "cap": cap}
+
+    # ------------------------------------------------------------------ host side
+    def read_into(self, path, mv, threads):
+        return _st_g4_read_into(path, mv, threads)
+
+    def sync_host(self, path):
+        """A miss: the whole .nb4 into a fresh PAGEABLE buffer (the copies from it are synchronous to the host)."""
+        import torch
+        h = self._hdr.get(path)
+        n = h.file_size if h is not None else os.path.getsize(path)
+        t = torch.empty(n, dtype=torch.uint8)
+        hdr, _stamp = _st_g4_read_into(path, memoryview(t.numpy()), _st_read_threads())
+        if hdr is None:
+            raise _G4Refused("%s grew since the build" % path)
+        return t, hdr
+
+    def raw_same(self, path):
+        raw, st = self._raw[path]
+        try:
+            now = _st_file_stamp(raw)
+        except OSError:
+            now = None
+        if now != st:
+            raise _G4Refused("raw pack %s changed since the build (stamp %s, built %s)" % (raw, now and list(now),
+                                                                                           list(st)))
+
+    # ------------------------------------------------------------------ GPU side
+    def _run_tensor(self, codes_h, lo_h, pos_h, val_h, idx, N, G, out_u8, C, ck_slot, k, ev):
+        """Issue a tensor's chunks: H2D of the compressed chunk on `cs` into staging buffer k&1, decode + escapes on
+        `ks` into out_u8, then the checksum of the whole tensor into ck[ck_slot]. Returns the next event counter."""
+        import torch
+        cs, ks, stg = self.cs, self.ks, self.stg
+        n_esc = int(pos_h.numel())
+        nG = -(-N // G)
+        if idx.size != nG + 1 or int(idx[0]) != 0 or int(idx[-1]) != n_esc or bool((idx[1:] < idx[:-1]).any()):
+            raise _G4Refused("escape index malformed (%d entries, ends %d, n_esc %d)" % (idx.size, int(idx[-1]), n_esc))
+        for s in range(0, N, C):
+            m = min(C, N - s)
+            e0, e1 = int(idx[s // G]), int(idx[min(-(-(s + m) // G), nG)])
+            ne = e1 - e0
+            if ne < 0 or ne > stg["cap"]:
+                raise _G4Refused("escape window of %d entries (cap %d)" % (ne, stg["cap"]))
+            b = k & 1
+            cs.wait_event(self.done[b])
+            with torch.cuda.stream(cs):
+                if ev is not None:
+                    ev[k][0].record(cs)
+                stg["codes"][b][:m // 2].copy_(codes_h[s // 2:(s + m) // 2], non_blocking=True)
+                stg["lo"][b][:m].copy_(lo_h[s:s + m], non_blocking=True)
+                if ne:
+                    stg["pos"][b][:ne].copy_(pos_h[e0:e1], non_blocking=True)
+                    stg["val"][b][:ne].copy_(val_h[e0:e1], non_blocking=True)
+                self.copied[b].record(cs)
+                if ev is not None:
+                    ev[k][1].record(cs)
+            ks.wait_event(self.copied[b])
+            if ev is not None:
+                ev[k][2].record(ks)
+            n8 = m // 8
+            self.k_dec(grid=(min((n8 + 255) // 256, 65535), 1, 1), block=(256, 1, 1),
+                       args=[stg["codes"][b], stg["lo"][b], out_u8[2 * s:], n8], stream=ks)
+            if ne:
+                self.k_esc(grid=((ne + 255) // 256, 1, 1), block=(256, 1, 1),
+                           args=[out_u8[2 * s:], stg["pos"][b], stg["val"][b], ne, s, m], stream=ks)
+            self.done[b].record(ks)
+            if ev is not None:
+                ev[k][3].record(ks)
+            k += 1
+        if ev is not None:
+            ev[k][2].record(ks)
+        self.k_cks(grid=(1024, 1, 1), block=(256, 1, 1), args=[out_u8, (2 * N) // 4, self.ck[ck_slot:]], stream=ks)
+        if ev is not None:
+            ev[k][3].record(ks)
+        k += 1
+        return k
+
+    def decode(self, L, path, host, hdr, ra):
+        """The slab {name: device bf16 tensor} decoded from `host` (uint8 CPU tensor holding the whole .nb4 at offset
+        0). Raises _G4Refused on any check failure; on every exit no copy is still reading `host`."""
+        import numpy as np
+        import torch
+        bound = self._hdr.get(path)
+        if bound is None or hdr is None or hdr.sha != bound.sha:
+            raise _G4Refused("%s: header differs from the one the build bound" % os.path.basename(path))
+        self.raw_same(path)
+        t0 = time.perf_counter()
+        dev = torch.device(self.device)
+        cur = torch.cuda.current_stream(dev)
+        order = hdr.tensors                        # the source's FILE order (the converter wrote it so)
+        outs = {}
+        for t in order:                            # allocated exactly as `.to(device)` allocates, in file order
+            outs[t["name"]] = torch.empty(t["shape"], dtype=torch.bfloat16, device=dev)
+        ev = None
+        if self.timing:
+            nk = sum(-(-int(t["n"]) // self.C) + 1 for t in order)
+            ev = [[torch.cuda.Event(enable_timing=True) for _ in range(4)] for _ in range(nk)]
+        ok = False
+        try:
+            # the output memory may be blocks the current stream's queued work still reads: the decode waits for it
+            self.ks.wait_stream(cur)
+            with torch.cuda.stream(self.ks):
+                self.ck.zero_()
+            k = 0
+            nch = []
+            for i, t in enumerate(order):
+                def sec(key):
+                    off, nb = t[key]
+                    if off < 0 or off + nb > host.numel():
+                        raise _G4Refused("%s: section %s of %s outside the file" % (os.path.basename(path), key,
+                                                                                  t["name"]))
+                    return host[off:off + nb]
+                N = int(t["n"])
+                codes_h, lo_h, pos_u8, val_h, idx_u8 = sec("codes"), sec("lo"), sec("pos"), sec("val"), sec("idx")
+                if codes_h.numel() != N // 2 or lo_h.numel() != N or pos_u8.numel() != 4 * int(t["n_esc"]) \
+                        or val_h.numel() != int(t["n_esc"]) or outs[t["name"]].numel() != N:
+                    raise _G4Refused("%s: %s section sizes inconsistent" % (os.path.basename(path), t["name"]))
+                idx = idx_u8.numpy().view(np.int64)
+                k0 = k
+                k = self._run_tensor(codes_h, lo_h, pos_u8.view(torch.int32), val_h, idx, N, int(hdr.G),
+                                     outs[t["name"]].view(-1).view(torch.uint8), self.C, i, k, ev)
+                nch.append(k - k0)
+            self.end.record(self.ks)
+            self.end.synchronize()                 # host: every copy out of `host` and every kernel is done
+            cur.wait_stream(self.ks)
+            ck = [int(x) & ((1 << 64) - 1) for x in self.ck[:len(order)].cpu().tolist()]
+            for i, t in enumerate(order):
+                if ck[i] != int(t["cksum"], 16):
+                    raise _G4Refused("%s: GPU checksum of decoded %s %016x != recorded %s"
+                                     % (os.path.basename(path), t["name"], ck[i], t["cksum"]))
+            self.cks_checks += len(order)
+            if ev is not None:
+                j = 0
+                for n_t in nch:
+                    for q in range(n_t - 1):
+                        self.h2d_ms += ev[j + q][0].elapsed_time(ev[j + q][1])
+                        self.kern_ms += ev[j + q][2].elapsed_time(ev[j + q][3])
+                    self.cks_ms += ev[j + n_t - 1][2].elapsed_time(ev[j + n_t - 1][3])
+                    j += n_t
+            if self.verify == "first" and path not in self._sha_done:
+                ts = time.perf_counter()
+                import hashlib
+                h = hashlib.sha256()
+                h.update(hdr.source_header_bytes())
+                for t in order:
+                    u8 = outs[t["name"]].view(-1).view(torch.uint8)
+                    for a in range(0, u8.numel(), _G4_SHA_CHUNK):
+                        h.update(u8[a:a + _G4_SHA_CHUNK].cpu().numpy())
+                got = h.hexdigest()
+                self.sha_s += time.perf_counter() - ts
+                if got != hdr.source["sha256"]:
+                    raise _G4Refused("%s: sha256 of the decoded pack %s != the raw pack's %s"
+                                     % (os.path.basename(path), got[:16], hdr.source["sha256"][:16]))
+                self._sha_done.add(path)
+                self.sha_checks += 1
+            ok = True
+        finally:
+            if not ok:
+                try:
+                    self.cs.synchronize()
+                    self.ks.synchronize()
+                except Exception:                                             # noqa: BLE001
+                    pass
+        self.wall_s += time.perf_counter() - t0
+        if ra:
+            self.n_ra += 1
+        else:
+            self.n_sync += 1
+        self.bytes_in += hdr.file_size
+        self.bytes_out += sum(2 * int(t["n"]) for t in order)
+        return outs
+
+    def refuse(self, L, path, err):
+        why = "%s: %s" % (type(err).__name__, _ascii(err)[:300])
+        self.refused[L] = why
+        self.log("[arc/gpu4] WARNING: LAYER %d REFUSED -- %s -- it is served from its RAW pack (today's read) for the "
+                 "rest of this run; the compressed slab was NOT used" % (L, why))
+
+    def note_tier_bypass(self, L):
+        self.tier_bypass += 1
+        if self.tier_bypass == 1:
+            self.log("[arc/gpu4] a host-RAM tier was attached after construction: its reads (layer %d first) take the "
+                     "RAW path -- counted in the summary" % L)
+
+    def summary(self):
+        n = self.n_ra + self.n_sync
+        s = ("decoded %d slab(s) (%d from the read-ahead, %d synchronous) | read %.2f GiB of .nb4 -> %.2f GiB of bf16 "
+             "(%.4fx) | decode pipeline %.1fs wall (%.1f ms/slab excl. first-use sha %.1fs) | %d GPU checksum(s), %d "
+             "sha256 check(s) | refused %d%s"
+             % (n, self.n_ra, self.n_sync, self.bytes_in / float(1 << 30), self.bytes_out / float(1 << 30),
+                (self.bytes_out / float(self.bytes_in)) if self.bytes_in else 0.0, self.wall_s,
+                1e3 * (self.wall_s - self.sha_s) / max(1, n), self.sha_s, self.cks_checks, self.sha_checks,
+                len(self.refused), (" %s" % sorted(self.refused)) if self.refused else ""))
+        if self.timing and n:
+            s += (" | GPU events per slab: H2D %.1f ms, decode kernels %.1f ms, checksum %.1f ms"
+                  % (self.h2d_ms / n, self.kern_ms / n, self.cks_ms / n))
+        if self.tier_bypass:
+            s += " | RAW reads through a late-attached RAM tier: %d" % self.tier_bypass
+        return s
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.log("[arc/gpu4] summary: %s" % self.summary())
+        try:
+            import torch
+            if self.stg is not None:
+                self.cs.synchronize()
+                self.ks.synchronize()
+                torch.cuda.current_stream(torch.device(self.device)).synchronize()
+            self.stg = None
+        except Exception:                                                     # noqa: BLE001
+            pass
+
+
+class _SlabReadAheadG4(_SlabReadAheadQ):
+    """The opt2 read-ahead reading the COMPRESSED .nb4 files: protocol, predictor, kept turnaround buffer, stale-file
+    refusal and buffer safety are `_SlabReadAheadQ`'s, unchanged; only the buffer size (`_alloc_locked`: the largest
+    .nb4 of the set) and what the worker reads (`_run`: `_st_g4_read_into`) differ."""
+
+    def __init__(self, names, device, layers, log=_log):
+        _SlabReadAheadQ.__init__(self, names, device, layers, log=log)
+        self.g4 = None
+
+    @classmethod
+    def maybe(cls, streamer, g4, log=_log):
+        ra = super(_SlabReadAheadG4, cls).maybe(streamer, log=log)
+        if ra is not None:
+            ra.g4 = g4
+            log("[arc/gpu4] the opt2 read-ahead reads the COMPRESSED .nb4 files into its pinned host buffers; the "
+                "consumer copies them compressed to the GPU and decodes there")
+        return ra
+
+    def _alloc_locked(self, path):
+        import torch
+        need = raw_need = int(self.g4.max_file) + _ST_RA_ALIGN
+        need = -(-need // (1 << 21)) * (1 << 21)
+        total = need * self.NBUF
+        pinned = torch.device(self.device).type == "cuda"
+        why = "" if pinned else "the target device is not CUDA"
+        block = None
+        if pinned:
+            try:
+                block = torch.empty(total, dtype=torch.uint8, pin_memory=True)
+            except Exception as e:                                            # noqa: BLE001
+                block, pinned = None, False
+                why = "pinning failed: %s" % _ascii(e)[:200]
+        if block is None:
+            try:
+                block = torch.empty(total, dtype=torch.uint8)
+            except Exception as e:                                            # noqa: BLE001
+                self._disabled = "host buffer allocation failed: %s" % _ascii(e)[:200]
+                self.log("[arc/gpu4] read-ahead DISABLED: %s -- reads stay synchronous" % self._disabled)
+                return False
+        self._block = block
+        for i in range(self.NBUF):
+            t = block[i * need:(i + 1) * need]
+            b = self._Buf()
+            b.t, b.mv, b.pinned = t, memoryview(t.numpy()), pinned
+            self._bufs.append(b)
+            self._free.append(b)
+        self._pinned = pinned
+        self.log("[arc/gpu4] read-ahead: %d x %.3f GiB carved from ONE %.3f GiB %s host block (largest .nb4 %.3f GiB)%s"
+                 % (self.NBUF, need / float(1 << 30), total / float(1 << 30), "PINNED" if pinned else "PAGEABLE",
+                    raw_need / float(1 << 30), ("" if pinned else " (%s)" % why)))
+        return True
+
+    def _run(self):
+        while True:
+            with self._cv:
+                while True:
+                    if self._stop:
+                        return
+                    j = None
+                    for x in self._q:
+                        if x.state == "queued":
+                            j = x
+                            break
+                    if j is not None and self._free:
+                        break
+                    self._cv.wait()
+                j.buf = self._free.pop()
+                j.state = "reading"
+                self._n_reading += 1
+            layout = stamp = err = None
+            try:
+                layout, stamp = _st_g4_read_into(j.path, j.buf.mv, j.threads)
+            except BaseException as e:                     # noqa: BLE001 -- re-raised by take()
+                err = e
+            with self._cv:
+                self._n_reading -= 1
+                j.layout, j.stamp, j.err, j.state = layout, stamp, err, "done"
+                if layout is not None:
+                    self.bytes_read += int(layout.file_size)
+                if j.dropped:
+                    self._free_locked(j)
+                self._cv.notify_all()
+
+
+def _gpu4_attach(s, log=_log):
+    """Wire gpu4 into a freshly built ExpertStreamer. Called from __init__ ONLY when NEURAHASH_ST_GPU4 is set to
+    something other than unset/"0". True = gpu4 owns the reads; False = it declined (logged loudly) and __init__ runs
+    today's wiring, unchanged."""
+    raw = str(os.environ.get(ENV_ST_GPU4, "") or "").strip()
+    if raw != "1":
+        log("[arc/gpu4] ignoring %s=%r (want 0 or 1) -- it stays OFF, reads stay raw safetensors" % (ENV_ST_GPU4,
+                                                                                                     _ascii(raw)))
+        return False
+    if type(s)._read is not ExpertStreamer._read:
+        log("[arc/gpu4] NOT started: %s overrides _read -- reads stay raw safetensors" % type(s).__name__)
+        return False
+    if s.ram_tier is not None:
+        log("[arc/gpu4] NOT started: the host-RAM tier (%s) is on -- reads stay raw safetensors" % _RAM_TIER_ENV)
+        return False
+    import torch
+    if torch.device(s.device).type != "cuda" or not torch.cuda.is_available():
+        log("[arc/gpu4] NOT started: the target %s is not a CUDA device -- reads stay raw safetensors" % s.device)
+        return False
+    if _st_codec_requested() or _st_l1_requested():
+        log("[arc/gpu4] note: %s / lever 1 are not combined with gpu4 and are ignored while gpu4 is ON"
+            % ENV_ST_PACK_CODEC)
+    try:
+        mod, mfile, msha = _st_nb4_module()
+    except Exception as e:                                                    # noqa: BLE001
+        log("[arc/gpu4] WARNING: NOT started: nb4_codec import failed (%s: %s) -- reads stay raw safetensors"
+            % (type(e).__name__, _ascii(e)[:200]))
+        return False
+    cdir = str(os.environ.get(ENV_ST_GPU4_DIR, "") or "").strip() or (os.path.normpath(s.pack_dir) + "_c4")
+    try:
+        cmi = int(str(os.environ.get(ENV_ST_GPU4_CHUNK_MI, "") or "4").strip())
+    except ValueError:
+        cmi = 4
+    if cmi not in (1, 2, 4, 8, 16):
+        log("[arc/gpu4] ignoring %s=%r -- chunk 4 Mi" % (ENV_ST_GPU4_CHUNK_MI, cmi))
+        cmi = 4
+    ver = str(os.environ.get(ENV_ST_GPU4_VERIFY, "") or "cksum").strip().lower()
+    if ver not in ("first", "cksum"):
+        log("[arc/gpu4] ignoring %s=%r -- verify 'cksum'" % (ENV_ST_GPU4_VERIFY, ver))
+        ver = "cksum"
+    timing = str(os.environ.get(ENV_ST_GPU4_TIMING, "") or "").strip() == "1"
+    g4 = _G4Codec(mod, cdir, _ST_SLAB_NAMES, s.device, cmi << 20, ver, timing, log=log)
+    ok, why = g4.check(s.layers, s.pack_dir)
+    if not ok:
+        log("[arc/gpu4] WARNING: NOT started: no matching sha-bound compressed set in %s: %s -- reads stay raw "
+            "safetensors (today's path)" % (cdir, why))
+        return False
+    try:
+        g4.start()
+    except Exception as e:                                                    # noqa: BLE001
+        g4.stg = None
+        log("[arc/gpu4] WARNING: ************ the GPU decoder could not be compiled or failed its self-test (%s: %s) "
+            "-- FALLING BACK to raw safetensors reads (today's path) ************" % (type(e).__name__, _ascii(e)[:400]))
+        return False
+    s._g4 = g4
+    ra = _SlabReadAheadG4.maybe(s, g4, log=log) if _st_prefetch_requested(log=log) else None
+    s._prefetch = ra
+    s._read = s._read_g4
+    s._ra_schedule = s._g4_schedule
+    log("[arc/gpu4] ON (%s=1): %d MoE layer(s) read from %s -- %.2f GiB stored for %.2f GiB of slabs (%.4fx) | every "
+        "layer bound to its raw pack (manifest + header sha256 + raw stamp + header bytes) | verify %s + GPU checksum "
+        "every decode | nb4_codec %s sha256 %s | read-ahead %s"
+        % (ENV_ST_GPU4, len(s.layers), cdir, g4.stored / float(1 << 30), g4.decoded / float(1 << 30),
+           (g4.decoded / float(g4.stored)) if g4.stored else 0.0, ver, mfile, msha,
+           "ON (opt2, compressed)" if ra is not None else "off"))
+    return True
+
+
 # ============================================================================== STAGE -- PACK
 def stage_pack(opts):
     """Fuse the checkpoint's per-expert tensors into one file per MoE layer."""
@@ -3181,7 +3771,9 @@ class ExpertStreamer:
         # Pack codec (NEURAHASH_ST_PACK_CODEC=nhz1, `_codec_attach`): unset/"0" -> the first condition is False
         # before anything is looked at, so the two branches below run exactly as before. On, it owns the reads
         # -- unless it declines (logged), and then the two branches below run exactly as before as well.
-        if _st_codec_requested() and _codec_attach(self):
+        if _st_gpu4_requested() and _gpu4_attach(self):
+            pass                                   # opt3c (STAGING): NEURAHASH_ST_GPU4=1, GPU-decoded packs
+        elif _st_codec_requested() and _codec_attach(self):
             pass
         elif _st_l1_requested():
             _lever1_attach(self)
@@ -3411,6 +4003,62 @@ class ExpertStreamer:
         self.bytes_streamed += gu.numel() * 2 + dn.numel() * 2
         return gu, dn
 
+    def _read_g4(self, L):
+        """`_read` with NEURAHASH_ST_GPU4=1 (opt3c): the slab DECODED ON THE GPU from `<gpu4 dir>/layer_L.nb4`. Order of
+        events is `_read_ra2`'s: a hit plans the next reads first, then copies + decodes; a miss reads synchronously,
+        plans, then copies + decodes. A refused layer (any failed check, logged loudly) and a late-attached RAM tier take
+        today's `_read`, verbatim. `bytes_streamed` keeps meaning "bytes delivered"."""
+        g4 = self._g4
+        if self.ram_tier is not None or L in g4.refused:
+            if self.ram_tier is not None:
+                if self._prefetch is not None:
+                    self._prefetch.drop_pending()
+                g4.note_tier_bypass(L)
+            return ExpertStreamer._read(self, L)
+        p = g4.path(L)
+        ra = self._prefetch
+        try:
+            if ra is None or L in self.pin:
+                host, hdr = g4.sync_host(p)
+                slab = g4.decode(L, p, host, hdr, False)
+            else:
+                nxt = ra.observe(L)
+                nxt2 = ra.peek(nxt) if nxt is not None else None
+                job = None
+                try:
+                    job = ra.take(L, p)
+                    if job is None:
+                        host, hdr = g4.sync_host(p)
+                        self._g4_plan(L, nxt, nxt2, None)
+                        slab = g4.decode(L, p, host, hdr, False)
+                    else:
+                        self._g4_plan(L, nxt, nxt2, job)
+                        slab = g4.decode(L, p, job.buf.t, job.layout, True)
+                finally:
+                    if job is not None:
+                        ra.give_back(job)          # decode returned or raised with no copy still reading the buffer
+        except (_G4Refused, g4.mod.Nb4Error) as e:
+            g4.refuse(L, p, e)
+            return ExpertStreamer._read(self, L)
+        gu, dn = slab["gate_up"], slab["down"]
+        self.bytes_streamed += gu.numel() * 2 + dn.numel() * 2
+        return gu, dn
+
+    def _g4_plan(self, L, nxt, nxt2, job):
+        keep = job if (job is not None and nxt == L) else None
+        th = _st_read_threads()
+        want = []
+        for x in (nxt, nxt2):
+            if x is None or x in self.cache or x not in self._managed or x in self._g4.refused:
+                continue
+            want.append((x, self._g4.path(x), th))
+        return self._prefetch.plan(want, keep=keep)
+
+    def _g4_schedule(self, L):
+        if L is None or L in self.cache or L not in self._managed or self._prefetch is None or L in self._g4.refused:
+            return False
+        return self._prefetch.schedule(L, self._g4.path(L), _st_read_threads())
+
     def _nhz_schedule(self, L):
         """`_ra_schedule` for the codec: the predicted layer's .nhz, decoded with the codec's thread count."""
         if L is None or L in self.cache or L not in self._managed or self._prefetch is None:
@@ -3510,6 +4158,9 @@ class ExpertStreamer:
         cx = getattr(self, "_codec", None)         # the pack codec (NEURAHASH_ST_PACK_CODEC=nhz1)
         if cx is not None:
             cx.close()
+        g4 = getattr(self, "_g4", None)            # opt3c (NEURAHASH_ST_GPU4=1)
+        if g4 is not None:
+            g4.close()
 
 
 def build_trunk_model(device, log=_log):

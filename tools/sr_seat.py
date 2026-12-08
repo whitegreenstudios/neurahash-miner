@@ -49,6 +49,13 @@ Configuration (no machine paths in the code; every path comes from the environme
   NEURAHASH_SEAT_PROFILE      optional JSON file with the same keys in lower case (runner, config_dir, shard_dir,
                               pack_dir, base_data, min_start_ram_gib, kill_ram_gib); the environment wins over the file
   NEURAHASH_ST_*              passed to the runner unchanged (its read-ahead knobs; defaults READ_THREADS 4, PREFETCH 1)
+  NEURAHASH_ST_GPU4=1         3.11.2, optional: read the expert packs through a compressed (nibble-4, lossless) copy
+                              made by glm-node/tools/nb4_convert.py and decode it on the GPU. Placement only: the
+                              decoded bytes are the raw pack's, every slab is checked, and any layer whose copy does
+                              not match its raw pack is read raw. With it on (and a converted set present) the seat
+                              uses 8 read threads instead of 4. Unset = 3.11.1 exactly.
+  NEURAHASH_SEAT_PACK_C4_DIR  3.11.2, optional: where the compressed set is (default: <pack_dir>_c4); passed to the
+                              runner as NEURAHASH_ST_GPU4_DIR, only when NEURAHASH_ST_GPU4=1
 
 Other subcommands (run on the GPU PC; nothing here runs in the CPU tests except through fakes):
   fingerprint --box B          print this box's raw / canonical determinism fingerprint and class (no CUDA context)
@@ -109,7 +116,16 @@ ENV_KEYS = {"runner": "NEURAHASH_SEAT_RUNNER", "config_dir": "NEURAHASH_SEAT_CON
             "pack_dir": "NEURAHASH_SEAT_PACK_DIR", "base_data": "NEURAHASH_SEAT_BASE_DATA",
             "min_start_ram_gib": "NEURAHASH_SEAT_MIN_START_RAM_GIB", "kill_ram_gib": "NEURAHASH_SEAT_KILL_RAM_GIB",
             # 3.10.2: this PC's expert residency (placement only; unset = the recipe's values, behaviour unchanged)
-            "pin_layers": "NEURAHASH_SEAT_PIN_LAYERS", "vram_cap_gb": "NEURAHASH_SEAT_VRAM_CAP_GB"}
+            "pin_layers": "NEURAHASH_SEAT_PIN_LAYERS", "vram_cap_gb": "NEURAHASH_SEAT_VRAM_CAP_GB",
+            # 3.11.2: the compressed (nibble-4) pack set; used only when NEURAHASH_ST_GPU4=1 (placement only)
+            "pack_c4_dir": "NEURAHASH_SEAT_PACK_C4_DIR"}
+# 3.11.2: the compressed-pack opt-in. With it on, the runner's GPU decoder reads ~25% fewer bytes per step, and the
+# read side is the bottleneck, so the seat uses 8 read threads (measured 2026-12-08, RTX 4060: 46.49 s/step raw at 8
+# threads -> 34.61 s/step compressed, bit-identical); unset, everything is exactly 3.11.1 (4 threads).
+ENV_GPU4 = "NEURAHASH_ST_GPU4"
+ENV_GPU4_DIR = "NEURAHASH_ST_GPU4_DIR"
+NB4_SET_NAME = "nb4_set.json"
+GPU4_READ_THREADS = "8"
 # GLM-4.7-Flash: MoE layers 1..46 can be held resident (the runner pins range(1, 1 + pin_layers)); each resident layer
 # costs ~1.125 GiB of VRAM; with no layer resident a seat peaks at 5.54-5.76 GiB at micro_batch 2 (measured
 # 2026-12-07, 5090). 3.11.0: at micro_batch 18 with the 1620 tokens-per-pass cap the base peak is ~6.36 GiB reserved
@@ -146,7 +162,7 @@ def seat_config(environ=None, small_card=False):
             prof = json.load(f)
     cfg = {"runner": DEFAULT_RUNNER, "config_dir": "", "shard_dir": "", "pack_dir": "", "base_data": "",
            "min_start_ram_gib": 10.0 if small_card else 16.0, "kill_ram_gib": 6.0 if small_card else 10.0,
-           "pin_layers": None, "vram_cap_gb": None}
+           "pin_layers": None, "vram_cap_gb": None, "pack_c4_dir": ""}
     for k, ek in ENV_KEYS.items():
         v = env.get(ek, "").strip() or prof.get(k)
         if v not in (None, ""):
@@ -563,8 +579,24 @@ def child_env(cfg, recipe, environ=None):
                 "NEURAHASH_SD_SHARD_DIR": cfg["shard_dir"], "NEURAHASH_SD_CONFIG_DIR": cfg["config_dir"],
                 "NEURAHASH_SD_LAYER_PACK_DIR": cfg["pack_dir"], "NEURAHASH_ST_READ_THREADS": "4",
                 "NEURAHASH_ST_PREFETCH": "1", "NEURAHASH_VRAM_CAP_GB": repr(float(recipe["vram_cap_gb"]))})
+    if str(st.get(ENV_GPU4, "")).strip() == "1":
+        c4 = gpu4_dir(cfg, st)
+        env[ENV_GPU4_DIR] = c4
+        if os.path.isfile(os.path.join(c4, NB4_SET_NAME)):
+            env["NEURAHASH_ST_READ_THREADS"] = GPU4_READ_THREADS
     env.update(st)
     return env
+
+
+def gpu4_dir(cfg, st=None):
+    """3.11.2: the compressed pack set's directory: an explicit NEURAHASH_ST_GPU4_DIR (passed to the runner unchanged,
+    so it wins), else NEURAHASH_SEAT_PACK_C4_DIR (or the profile's pack_c4_dir), else <pack_dir>_c4 (the runner's own
+    default)."""
+    st = st or {}
+    d = str(st.get(ENV_GPU4_DIR, "")).strip() or cfg.get("pack_c4_dir")
+    if not d and cfg.get("pack_dir"):
+        d = os.path.normpath(cfg["pack_dir"]) + "_c4"
+    return d
 
 
 def _parent_torch():

@@ -1,7 +1,7 @@
 {
-  "git_commit": "bfe0b4fc6aa75e9fe17833bfff4e075d2b15dd9c",
-  "published_ts": 1796714183,
-  "signature": "eaee74b9837d66ba44a32343f0aa0af5666dd6a22eff3a55c0f72a33754dff6302f64945cb9e390b6cdcd3d2355124842ca925e6148430e4dd0460e6eaad41f21c",
+  "git_commit": "daef1392197db897a43088ae120df10908c4ca0a",
+  "published_ts": 1796782062,
+  "signature": "a85e3877fe85f25c332e28eea73dcae17ab12cc4471fb28ebcfbf64c0dba63e51d5d3e7de139acb7ba293c211d9325b8e3a9ec6f5b5a407971f3e02bfe45695a1c",
   "signer": "0x5168F6cc4cc05bfd6d4714906d68e083c02dDC66",
-  "version": "3.11.1"
+  "version": "3.11.2"
 }

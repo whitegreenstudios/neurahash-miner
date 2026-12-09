@@ -34,6 +34,41 @@ else runs (or that you run from the full node package).
 
 ---
 
+## Alpha 3.11.2 (2026-12-08) — optional compressed expert packs decoded on the GPU (opt-in); the runner is unchanged
+
+- **What it is.** An optional, lossless, compressed copy of the GLM-4.7-Flash expert packs. With it on, the seat
+  reads the smaller copy from disk, copies it to the GPU still compressed, and decodes it there (a small CUDA
+  kernel in `glm-node/tools/nb4_codec.py`, called from `glm-node/tools/glm_arc_eval.py`). Disk reading is the slow
+  part of an 8 GB-card seat, so reading less makes each step faster. The decoded bytes are the raw pack's bytes:
+  same losses, grad norms and adapter bytes as without it.
+- **How to turn it on.** Make the copy once (it reads the packs and never changes them):
+
+      python glm-node/tools/nb4_convert.py --packs <your pack dir> --out <your pack dir>_c4 --jobs 3
+
+  It first prints the space it needs and the free space, and refuses if less than 20 GB would be left; at the end
+  it checks every layer again (sha256 and byte-for-byte against the raw pack). Then set `NEURAHASH_ST_GPU4=1` for
+  the seat. If the copy is not at `<pack dir>_c4`, also set `NEURAHASH_SEAT_PACK_C4_DIR=<its folder>`. With the
+  switch on and a converted set present, the seat uses 8 read threads instead of 4. Unset, everything is exactly
+  3.11.1.
+- **Disk needed:** about 42 GB extra for the 46 GLM-4.7-Flash packs (55.6 GB -> 41.7 GB); the original packs are
+  kept and still needed.
+- **Measured (one RTX 4060, 2026-12-08, 8 read threads in both arms):** 46.49 -> 34.61 s/step (0.745x); disk read
+  per step 69 -> 44 GiB; bit-identical (losses, grad norms and the adapter's sha256); peak VRAM reserved 6.465 GiB,
+  36 MiB under the 6.5 GiB cap. Conversion: 671 s with `--jobs 3`.
+- **Safety.** Every compressed file is bound to its raw pack (size, time stamp, header bytes, sha256). A layer whose
+  copy does not match is read raw. Every decoded slab is checked on the GPU with a 64-bit checksum
+  (`NEURAHASH_ST_GPU4_VERIFY=first` adds a full sha256 on first use, ~2 minutes at each start); a slab that fails is
+  refused and that layer is read raw from then on.
+- **Limits.** Measured on one RTX 4060 only; the RTX 5090 has not been tested with it. The kernel is compiled
+  through PyTorch's private `torch.cuda._compile_kernel`; if that fails (a PyTorch version without it, or no NVRTC),
+  the seat logs `FALLING BACK` and reads the raw packs as in 3.11.1. Not combined with the host-RAM tier or the
+  older `NEURAHASH_ST_PACK_CODEC`.
+- **Campaign compatibility.** The runner file is byte-identical (sha256 `6ed2f56e...`), so 3.11.1 and 3.11.2 seats
+  share a campaign, with or without the switch. glm-node `MANIFEST.sha256` changes (three tools files), so a
+  Stage-0 card that pins `glm_node_manifest_sha256` needs the 3.11.2 value. The fingerprint gap noted under 3.11.1
+  still stands: `runner_sha` hashes only the runner file, so it does not see this reader change; the reader is
+  certified to deliver the same bytes.
+
 ## Alpha 3.11.1 (2026-12-08) — small clean-ups and a slightly faster read-ahead; the runner is unchanged
 
 - **Example run card fixed.** `glm-node/examples/run_card.example.json` still passed `--vram-cap-margin 1.25`; it

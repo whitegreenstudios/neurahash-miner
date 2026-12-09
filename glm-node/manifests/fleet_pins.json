@@ -31,13 +31,23 @@
    "source": "<private repo>/scratchpad/glmnode_publish_1015/public_wg/wan_gradient_chain_ckpt.py"
   },
   "tools/glm_arc_eval.py": {
-   "note": "release 3.11.1: 6ce813f8 (3.11.0) plus the option-2 read-ahead (_SlabReadAheadQ: 2 reads in flight + turnaround reuse; default on wherever NEURAHASH_ST_PREFETCH=1; NEURAHASH_ST_RA2=0 restores the 3.11.0 read-ahead unchanged). Scheduling only: losses, grad norms and adapter bytes identical (STREAMING_OPT2_2026-12-08: RTX 4060 + RTX 5090), so 3.11.0 and 3.11.1 seats share a campaign (the runner is unchanged)",
-   "sha256": "7ab9e241e80f336c45f6b7151e7188dcd8fca40659040b43235868bdd04c339f",
-   "source": "<private repo>/scratchpad/packcodec_0924/tools/glm_arc_eval.py + STREAMING_OPT2_2026-12-08 opt2.diff"
+   "note": "release 3.11.2: 7ab9e241 (3.11.1) plus option 3 (NEURAHASH_ST_GPU4=1: expert slabs read from a sha-bound compressed nibble-4 copy made by tools/nb4_convert.py, copied to the GPU compressed and decoded there by an NVRTC kernel; every decoded slab checked (64-bit checksum; sha256 on first use with NEURAHASH_ST_GPU4_VERIFY=first); a layer whose copy does not match its raw pack is read raw; a kernel that cannot compile falls back to the 3.11.1 path). Placement only: losses, grad norms and adapter bytes identical (STREAMING_OPT3C_2026-12-08, RTX 4060); unset = 3.11.1 exactly; the runner is unchanged",
+   "sha256": "871ab8c4a9e807e2f297c90cb9c37f8134afbaf7894a2a0f2803c99321af99a0",
+   "source": "<private repo>/scratchpad/packcodec_0924/tools/glm_arc_eval.py + STREAMING_OPT2_2026-12-08 opt2.diff + STREAMING_OPT3C_2026-12-08 opt3c.diff"
   },
   "tools/glm_capture_layer_major.py": {
    "sha256": "8165656803ea4d93fbf040b6d58c6077e789039409f2d3f62b8d2c7069b09491",
    "source": "<private repo>/tools/glm_capture_layer_major.py"
+  },
+  "tools/nb4_codec.py": {
+   "note": "release 3.11.2: the nibble-4 lossless bf16 codec (format, converter, independent verifier, CUDA kernel source) read by glm_arc_eval only when NEURAHASH_ST_GPU4=1",
+   "sha256": "189a9b662141c0e53828cc709cb902e3ed9eb0bcbbfdc7ae04616c5b7c00d08f",
+   "source": "<private repo>/STREAMING_OPT3C_2026-12-08 staging glm-node/tools/nb4_codec.py"
+  },
+  "tools/nb4_convert.py": {
+   "note": "release 3.11.2: the user converter for NEURAHASH_ST_GPU4=1 (space check first, refuses below 20 GB left; every layer verified sha256 + byte-equal at the end)",
+   "sha256": "ab17d3ff1ca80c0a134ea22cd2461416f0bdcd083008c3048d3a934017ed5de6",
+   "source": "release 3.11.2 (public repo)"
   },
   "tools/nhz_codec.py": {
    "sha256": "f3b07a462e7cdc369e2af6e05866cf5b9bcfc5f8fae5fd616fb87e4033d1e393",
